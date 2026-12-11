@@ -191,7 +191,7 @@ function usdQuote(status, unit, scale) {
 
 export async function readUsdQuote(site) {
   const status = await json(site.origin + '/api/status', { Accept: 'application/json' }, '站点配置')
-  const { unit, scale } = display(status, site.origin)
+  const { unit, scale } = display(status, site.accountingOrigin ?? site.origin)
   if (unit !== site.unit) throw new ApiError('站点计价单位已变更，请先刷新余额。')
   return usdQuote(status, unit, scale)
 }
@@ -205,10 +205,11 @@ export async function profitScale(origin, rate) {
   return scale * rmb
 }
 
-export async function readDayQuota({ origin, userId }, token, day, at, admin) {
+export async function readDayQuota({ origin, userId }, token, day, at, admin, since = 0) {
   const [y, m, d] = day.split('-').map(Number)
-  const start = new Date(y, m - 1, d).getTime() / 1000
+  const start = Math.max(new Date(y, m - 1, d).getTime() / 1000, Math.ceil(since / 1000))
   const end = Math.min(Math.floor(at / 1000), new Date(y, m - 1, d + 1).getTime() / 1000 - 1)
+  if (start > end) return 0
   const params = new URLSearchParams({ type: '2', start_timestamp: String(start), end_timestamp: String(end) })
   const headers = { Accept: 'application/json', Authorization: 'Bearer ' + token }
   if (userId) headers['New-Api-User'] = userId
@@ -217,7 +218,7 @@ export async function readDayQuota({ origin, userId }, token, day, at, admin) {
   return numeric(data?.quota)
 }
 
-export async function querySite({ origin, token, userId }, previous, now = new Date()) {
+export async function querySite({ origin, token, userId, accountingOrigin }, previous, now = new Date()) {
   const headers = { Accept: 'application/json', Authorization: 'Bearer ' + token }
   if (userId) headers['New-Api-User'] = userId
   const results = await Promise.allSettled([
@@ -234,7 +235,7 @@ export async function querySite({ origin, token, userId }, previous, now = new D
   const [status, user] = results.map((r) => r.value)
   if (!user || !Number.isSafeInteger(user.id) || user.id <= 0 || !status)
     throw new ApiError('该地址没有返回有效的 New API 账户。')
-  const { unit, scale } = display(status, origin)
+  const { unit, scale } = display(status, accountingOrigin ?? origin)
   const today = dayKey(now),
     end = Math.floor(now.getTime() / 1000),
     startOfToday = Math.floor(localMidnight(now).getTime() / 1000)

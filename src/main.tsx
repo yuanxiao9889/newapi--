@@ -31,6 +31,7 @@ import { ProfitPage } from './profit'
 import { ConfigTransfer } from './config-transfer'
 import { api, message } from './native'
 import {
+  dayKey,
   fullTime,
   unitName,
   unitParts,
@@ -351,6 +352,7 @@ function App({ desk }: { desk: Desk }) {
           {page === 'home' && desk.sites.length > 0 && (
             <Overview
               sites={sites}
+              todayProfit={desk.profit?.days.find(row => row.day === dayKey(now))}
               wallets={desk.wallets}
               unreadWalletCount={desk.unreadWalletCount}
               unit={unit}
@@ -375,7 +377,7 @@ function App({ desk }: { desk: Desk }) {
               add={add}
             />
           )}
-          {page === 'profit' && <ProfitPage book={desk.profit} refresh={refresh} loading={loading} />}
+          {page === 'profit' && <ProfitPage book={desk.profit} inform={inform} />}
           {page === 'alerts' && (
             <section className="panel alerts-panel">
               <div className="table-tools">
@@ -519,6 +521,7 @@ function App({ desk }: { desk: Desk }) {
         <Detail
           key={site.id}
           site={site}
+          profit={desk.profit}
           editGlobalThreshold={desk.globalThreshold != null ? () => setThresholdSettings(true) : undefined}
           notices={desk.notices.filter((n) => n.siteId === site.id)}
           preview={(n) => setNoticeId(n.id)}
@@ -541,7 +544,7 @@ function App({ desk }: { desk: Desk }) {
             setAdding(false)
             setUnit(unit)
             setDetail(id)
-            inform(replacing ? (replacing.provider === 'custom' ? '余额接口已更新' : '令牌已更新') : '站点已保存，监控已启动')
+            inform(replacing ? '站点设置已更新' : '站点已保存，监控已启动')
           }}
         />
       )}

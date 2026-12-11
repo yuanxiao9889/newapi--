@@ -17,13 +17,16 @@ import {
   Wallet,
   X,
 } from 'lucide-react'
-import type { Site, Unit, Wallet as WalletAmount } from './model'
+import type { ProfitDay, Site, Unit, Wallet as WalletAmount } from './model'
 import {
+  cashPaidText,
   estimateLabel,
   fullTime,
   money,
+  netCostText,
   periodAvailable,
   series,
+  spendComparison,
   stateLabel,
   sumPeriod,
   unitSymbol,
@@ -32,11 +35,12 @@ import {
 } from './model'
 import { Mesh, SiteMark, Status, Trend } from './visuals'
 
-export type FilterKey = 'all' | 'low' | 'issue' | 'paused'
+export type FilterKey = 'all' | 'low' | 'issue' | 'paused' | 'retired'
 const hasBalanceAlert = (site: Site) => stateLabel(site)[0] === 'low'
 
 export function Overview({
   sites,
+  todayProfit,
   wallets,
   unreadWalletCount,
   unit,
@@ -44,6 +48,7 @@ export function Overview({
   onDetail,
 }: {
   sites: Site[]
+  todayProfit?: ProfitDay
   wallets: WalletAmount[]
   unreadWalletCount: number
   unit: Unit
@@ -53,7 +58,7 @@ export function Overview({
   const [span, setSpan] = useState<7 | 30>(7)
   const totalRmb = wallets.reduce((sum, w) => sum + w.rmb, 0)
   const unitWallets = wallets.filter((w) => w.unit === unit)
-  const unitSites = sites.filter((s) => s.unit === unit)
+  const unitSites = sites.filter((s) => s.unit === unit && !s.retiredFrom)
   const current = unitSites.filter((s) => periodAvailable(s, 'today')),
     monthly = unitSites.filter((s) => periodAvailable(s, 'month'))
   const today = current.reduce((a, s) => a + sumPeriod(s, 'today'), 0)
@@ -99,7 +104,7 @@ export function Overview({
           )}
           {unreadWalletCount > 0 && <div className="stat-foot">{unreadWalletCount} 个账户暂未取得钱包余额</div>}
         </section>
-        <section className="stat">
+        <section className="stat today-spend">
           <div className="stat-label">
             <span className="metric-icon violet">
               <Activity size={16} />
@@ -117,6 +122,12 @@ export function Overview({
             {delta !== null && '较昨日 · '}
             {current.length} / {unitSites.length} 个站点{estimated > 0 && ` · ${estimated} 个估算`}
           </div>
+          <dl className="spend-ledger" aria-label="今日全站钱包账目（人民币）">
+            <dt>上游净成本{(todayProfit?.provisional || todayProfit?.estimated) && '（暂估）'}</dt>
+            <dd>{netCostText(todayProfit)}</dd>
+            <dt>充值实付</dt>
+            <dd>{cashPaidText(todayProfit)}</dd>
+          </dl>
         </section>
         <section className="stat">
           <div className="stat-label">
@@ -172,7 +183,7 @@ export function Overview({
               ))}
             </div>
           </div>
-          <Trend data={series(unitSites, span)} unit={unit} />
+          <Trend data={series(sites.filter(s => s.unit === unit), span)} unit={unit} />
         </section>
         <section className="panel rank-panel">
           <div className="panel-heading">
@@ -217,6 +228,7 @@ const filters: Record<FilterKey, string> = {
   low: '余额偏低',
   issue: '连接异常',
   paused: '已暂停',
+  retired: '已弃用',
 }
 export function SiteTable({
   sites,
@@ -336,6 +348,7 @@ export function SiteTable({
             {rows.map((s) => {
               const address = new URL(s.origin)
               const siteUrl = s.provider === 'custom' ? address.origin : s.origin
+              const comparison = spendComparison(s)
               return <tr key={s.id} className={hasBalanceAlert(s) ? 'site-alert-row' : undefined} onClick={() => open(s)}>
                 <td>
                   <div className="site-identity">
@@ -364,8 +377,10 @@ export function SiteTable({
                 {(['today', 'month'] as const).map((k) => (
                   <td key={k} className="num">
                     {periodAvailable(s, k) ? (
-                      <>{money(sumPeriod(s, k), s.unit)}
-                        {k === 'today' && s.estimatedSince != null && <small className="balance-kind">{estimateLabel(s)}</small>}
+                      <>{k === 'today' && comparison ? <>{comparison[0]}<small className="balance-kind">{comparison[1]}</small></> :
+                        <>{money(sumPeriod(s, k), s.unit)}
+                          {k === 'today' && s.estimatedSince != null && <small className="balance-kind">{estimateLabel(s)}</small>}
+                        </>}
                       </>
                     ) : (
                       <span className="muted" title="暂无统计">

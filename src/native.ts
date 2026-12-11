@@ -1,4 +1,4 @@
-import type { BalanceKind, BalanceScope, CustomQuery, Desk, Mail, Provider, Site, Unit } from './model'
+import type { BalanceKind, BalanceScope, CustomQuery, Desk, Mail, Provider, RechargeRule, Site, Unit } from './model'
 export type Probe = {
   ticket: string
   unit: Unit
@@ -16,13 +16,15 @@ export type Probe = {
 }
 interface Native {
   state(): Promise<Desk>
+  setWalletTopUp(p: { day: string; key: string; previous: number; previousPaid?: number; previousRule?: RechargeRule;
+    amount?: number; mode?: 'add' | 'settings' | 'total'; paid?: number; rule?: RechargeRule; applyToOpening?: boolean }): Promise<void>
   saveProfitSource(p: { origin: string; userId: string; token: string; rate: number | null; start: string }): Promise<void>
-  exportConfig(p: { password: string }): Promise<{ count: number } | null>
-  importConfig(p: { password: string; applyPreferences: boolean }): Promise<{ added: number; skipped: number } | null>
+  exportConfig(p: { password: string }): Promise<{ count: number; profitDays: number; noticeCount: number } | null>
+  importConfig(p: { password: string; applyPreferences: boolean; mode?: 'merge' | 'restore' }): Promise<{ added: number; skipped: number } | null>
   openSite(p: { id: string }): Promise<void>
   setAutoUsd(p: { id: string; enabled: boolean; fallbackRate: number | null }): Promise<void>
   onChange(fn: (state: Desk) => void): () => void
-  probe(p: { origin: string; token: string; userId: string; provider: Provider; custom?: CustomQuery; id?: string; walletGroup?: string }): Promise<Probe>
+  probe(p: { origin: string; token: string; userId: string; provider: Provider; custom?: CustomQuery; id?: string; walletGroup?: string; migrateFrom?: string }): Promise<Probe>
   saveSite(p: { id?: string; ticket: string; name: string; threshold: number;
     autoUsd?: boolean; fallbackRate?: number | null; walletGroup?: string }): Promise<string>
   updateSite(p: {
@@ -31,9 +33,10 @@ interface Native {
     billing?: Site['billing']
     walletGroup?: string
     paused?: boolean
+    retired?: boolean
     remove?: boolean
   }): Promise<void>
-  refresh(p?: { id: string }): Promise<void>
+  refresh(p?: { id: string } | { income: true }): Promise<void>
   preferences(p: Partial<Pick<Desk, 'theme' | 'minutes' | 'globalThreshold' | 'followSystemProxy'>>): Promise<void>
   saveMail(p: { config: Mail; secret: string }): Promise<void>
   testMail(p: { config: Mail; secret: string }): Promise<number>

@@ -205,7 +205,7 @@ export function Trend({ data, unit }: { data: Point[]; unit: Unit }) {
               <stop offset="100%" stopColor="var(--line)" stopOpacity=".015" />
             </linearGradient>
           </defs>
-          {[0, 1, 2, 3].map((k) => (
+          {ticksY.map((k) => (
             <line
               key={k}
               x1="0"

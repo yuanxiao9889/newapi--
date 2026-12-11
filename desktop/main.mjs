@@ -11,17 +11,19 @@ import {
   shell,
   nativeImage,
 } from 'electron'
-import { join, dirname } from 'node:path'
+import { join, dirname, basename } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Monitor, displayState } from './monitor.mjs'
-import { saveProfitSource } from './profit.mjs'
+import { refreshProfitRevenue, saveProfitSource } from './profit.mjs'
+import { setWalletTopUp } from './balance-ledger.mjs'
 import { configureHttp } from './http.mjs'
 import { exportConfig, importConfig, readConfigFile, writeConfigFile } from './config-transfer.mjs'
 
 const appLabel = app.isPackaged ? 'QuotaDesk' : 'QuotaDesk 开发版'
 app.name = appLabel
 if (!app.isPackaged && !app.commandLine.hasSwitch('user-data-dir')) {
-  app.setPath('userData', join(app.getPath('appData'), 'QuotaDesk-dev'))
+  // Match the installed profile for SQLite, credential encryption and the single-instance lock.
+  app.setPath('userData', join(app.getPath('appData'), 'QuotaDesk'))
 }
 app.setAppUserModelId(app.isPackaged ? 'cn.quotadesk.monitor' : 'cn.quotadesk.monitor.dev')
 const here = dirname(fileURLToPath(import.meta.url)),
@@ -33,6 +35,7 @@ let window,
   timer,
   quitting = false,
   pendingExit,
+  restoring = false,
   activeRequests = 0,
   showOnReady = !(watched && app.commandLine.hasSwitch('quotadesk-start-hidden'))
 function show() {
@@ -125,22 +128,38 @@ if (!app.requestSingleInstanceLock()) {
       const actions = {
         state: () => displayState(monitor.state),
         saveProfitSource: (x) => saveProfitSource(monitor, x),
+        setWalletTopUp: (x) => setWalletTopUp(monitor, x),
         exportConfig: async ({ password }) => {
           const choice = await dialog.showSaveDialog(window, {
             title: '导出配置', filters: configFilters,
             defaultPath: join(app.getPath('documents'), 'QuotaDesk-' + new Date().toLocaleDateString('sv-SE') + '.qdconfig'),
           })
           if (choice.canceled) return null
-          const { bytes, count } = await exportConfig(monitor, password)
+          const { bytes, count, profitDays, noticeCount } = await exportConfig(monitor, password)
           await writeConfigFile(choice.filePath, bytes)
-          return { count }
+          return { count, profitDays, noticeCount }
         },
-        importConfig: async ({ password, applyPreferences }) => {
+        importConfig: async ({ password, applyPreferences, mode = 'merge' }) => {
           const choice = await dialog.showOpenDialog(window, {
             title: '导入配置', filters: configFilters, properties: ['openFile'],
           })
           if (choice.canceled) return null
-          return importConfig(monitor, await readConfigFile(choice.filePaths[0]), password, applyPreferences)
+          const path = choice.filePaths[0]
+          if (mode !== 'restore') return importConfig(monitor, await readConfigFile(path), password, applyPreferences, mode)
+          const confirmation = await dialog.showMessageBox(window, {
+            type: 'warning', title: '完整恢复', message: '用此备份覆盖本机工作区？',
+            detail: basename(path) + '\n站点、利润账本、凭据、提醒记录和偏好将恢复到备份时的状态。仅在本机存在的数据将被移除。',
+            buttons: ['取消', '覆盖并恢复'], defaultId: 0, cancelId: 0, noLink: true,
+          })
+          if (confirmation.response !== 1) return null
+          if (restoring) throw Error('正在恢复工作区。')
+          restoring = true
+          try {
+            // Let work using the previous workspace finish before replacing its IDs and credentials.
+            while (activeRequests > 1 || monitor.sending || monitor.sendingFlashduty)
+              await new Promise(done => setTimeout(done, 100))
+            return await importConfig(monitor, await readConfigFile(path), password, true, mode)
+          } finally { restoring = false }
         },
         openSite: ({ id }) => {
           const site = monitor.state.sites.find((s) => s.id === id)
@@ -154,7 +173,7 @@ if (!app.requestSingleInstanceLock()) {
         saveSite: (x) => monitor.saveSite(x),
         updateSite: (x) => monitor.updateSite(x),
         setAutoUsd: (x) => monitor.setAutoUsd(x),
-        refresh: (x) => (x?.id ? monitor.refreshSite(x.id) : monitor.sweep(true)),
+        refresh: (x) => x?.income ? refreshProfitRevenue(monitor) : x?.id ? monitor.refreshSite(x.id) : monitor.sweep(true),
         preferences: (x) => monitor.preferences(x),
         saveMail: (x) => monitor.configure(x),
         testMail: (x) => monitor.configure(x, true),
@@ -172,6 +191,7 @@ if (!app.requestSingleInstanceLock()) {
           )
             return { ok: false, error: '无效的窗口请求。' }
           if (pendingExit) return { ok: false, error: '开发版正在重新加载。' }
+          if (restoring && name !== 'state') return { ok: false, error: '正在恢复工作区，请稍候。' }
           activeRequests++
           try {
             return { ok: true, value: await handler(arg) }
@@ -182,19 +202,24 @@ if (!app.requestSingleInstanceLock()) {
           }
         })
       }
+      const runSweep = async (force = false) => {
+        if (pendingExit || restoring) return
+        activeRequests++
+        try { await monitor.sweep(force) } finally { activeRequests-- }
+      }
       tray = new Tray(nativeImage.createFromPath(join(here, 'assets/icon.ico')))
       tray.setToolTip(appLabel + ' · 余额监控')
       tray.setContextMenu(
         Menu.buildFromTemplate([
           { label: '打开 ' + appLabel, click: show },
-          { label: '立即查询', click: () => { if (!pendingExit) monitor.sweep(true).catch(report) } },
+          { label: '立即查询', click: () => runSweep(true).catch(report) },
           { type: 'separator' },
           { label: '退出并停止监控', click: () => app.quit() },
         ]),
       )
       tray.on('click', show)
       createWindow()
-      const tick = () => { if (!pendingExit) monitor.sweep().catch(report) }
+      const tick = () => runSweep().catch(report)
       timer = setInterval(tick, 15000)
       powerMonitor.on('resume', tick)
       tick()

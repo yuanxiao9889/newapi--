@@ -2,13 +2,15 @@ import { DatabaseSync } from 'node:sqlite'
 import { createHash, randomUUID } from 'node:crypto'
 import { ApiError, dayKey, querySite, readUsdQuote, siteAddress } from './new-api.mjs'
 import { querySub2Api } from './sub2api.mjs'
-import { dailySpend } from './daily-spend.mjs'
+import { dailySpend, pickWalletReading, previousDay, reconcilePoint, usesLocal } from './daily-spend.mjs'
 import { customConfig, queryCustom } from './custom-balance.mjs'
 import { emptyMail, mailConfig, mailIdentity, deliver, recipients } from './mail.mjs'
 import { nextRecipient, setRecipients, updateDelivery, needsDeliveryRecovery, recoverDelivery } from './notice-mail.mjs'
 import { integrationAddress, sendFlashduty } from './flashduty.mjs'
-import { siteIdentity } from './config-transfer.mjs'
-import { captureProfit, pollProfit, profitView } from './profit.mjs'
+import { siteIdentities } from './config-transfer.mjs'
+import { captureProfit, pollProfit, profitView, usesLegacyUsage } from './profit.mjs'
+import { balanceAccountingStart, ledgerWalletKey } from './balance-ledger.mjs'
+import { retiredOn, retirementStart } from './site-activity.mjs'
 
 const copy = structuredClone
 const empty = () => ({
@@ -104,10 +106,32 @@ function walletKey(site) {
   return JSON.stringify([site.origin, walletGroupName(site.walletGroup)])
 }
 
+// Extend the account's observed deductions across Keys, including a handoff
+// to a newly added Key. Overlapping requests have no reliable sample order.
+function accountWalletHistory(sites, site, previous, data, wallet, started, at) {
+  const group = walletKey(site), day = wallet.periodDay, yesterday = previousDay(day)
+  const history = (previous?.walletSpend?.accountHistory ?? []).filter(p => p.day < day).slice(-61)
+  const own = wallet.history.find(p => p.day === day)
+  let best = own
+  for (const member of sites) {
+    const prior = member.id === site.id ? previous : member
+    if (prior?.provider !== 'sub2api' || prior.balanceKind !== 'wallet' || walletKey(prior) !== group ||
+        !Number.isFinite(prior.balance) || prior.unit !== data.unit || !(prior.checked <= started) ||
+        (prior.periodDay !== day && prior.periodDay !== yesterday) || retirementStart(prior) || retiredOn(prior, prior.periodDay)) continue
+    const shared = prior.walletSpend?.accountHistory?.find(p => p.day === day && p.group === group)
+    const base = shared ?? prior.walletSpend?.history?.find(p => p.day === day)
+    const value = (base?.value ?? 0) + Math.max(0, prior.balance - data.balance)
+    const since = base?.since ?? prior.checked
+    if (!best || value > best.value || (value === best.value && since < best.since)) best = { value, since }
+  }
+  if (best) history.push({ day, group, value: best.value, since: best.since, at })
+  return history
+}
+
 function sharedWallets(sites) {
   const shared = new Map()
   for (const site of sites) {
-    if (site.provider !== 'sub2api' || site.balanceKind !== 'wallet' || !Number.isFinite(site.balance)) continue
+    if (site.provider !== 'sub2api' || site.balanceKind !== 'wallet' || !Number.isFinite(site.balance) || retirementStart(site)) continue
     const key = walletKey(site)
     const group = shared.get(key) ?? {}
     if (!group.latest || site.checked >= group.latest.checked) group.latest = site
@@ -133,51 +157,59 @@ function walletBalances(sites, shared) {
   return wallets
 }
 
-// Show a wallet estimate only once per account and day, when no Key reported spend.
+// Reconcile wallet deductions at account scope before exposing per-site totals.
 function walletSpendFallbacks(sites) {
-  const groups = new Map()
-  for (const site of sites.filter((s) => s.provider === 'sub2api')) {
+  const groups = new Map(), result = new Map()
+  for (const site of sites.filter(s => s.provider === 'sub2api')) {
     const key = walletKey(site)
-    const group = groups.get(key) ?? { reported: new Set(), estimates: new Map() }
-    if (Number.isFinite(site.todayValue)) group.reported.add(site.periodDay)
-    for (const p of site.history ?? []) group.reported.add(p.day)
-    for (const p of site.walletSpend?.history ?? []) {
-      const previous = group.estimates.get(p.day)
-      if (!previous || p.at > previous.point.at) group.estimates.set(p.day, { id: site.id, point: p })
-    }
-    groups.set(key, group)
+    const members = groups.get(key) ?? []
+    members.push(site)
+    groups.set(key, members)
   }
-  const result = new Map()
-  for (const { reported, estimates } of groups.values()) {
-    for (const [day, { id, point }] of estimates) {
-      if (reported.has(day)) continue
-      const rows = result.get(id) ?? []
-      rows.push(point)
-      result.set(id, rows)
+  for (const sites of groups.values()) {
+    const days = new Set(sites.flatMap(s => (s.walletSpend?.history ?? []).map(p => p.day)))
+    for (const day of days) {
+      const members = sites.map(site => {
+        const point = site.history?.find(p => p.day === day)
+        const wallet = site.walletSpend?.history?.find(p => p.day === day)
+        return { site, point, value: day === site.periodDay ? site.todayValue : point?.value,
+          localValue: point?.localValue, wallet: wallet?.value, walletAt: wallet?.at, since: wallet?.since }
+      })
+      const chosen = pickWalletReading(members)
+      if (!chosen) continue
+      const { site, point, value, wallet, since } = chosen
+      const reported = point && Object.hasOwn(point, 'reportedValue') ? point.reportedValue : value ?? null
+      const zeroBalance = point?.zeroBalance ?? (day === site.periodDay && site.balance === 0)
+      const rows = result.get(site.id) ?? []
+      rows.push({ ...reconcilePoint(day, reported, wallet, since, zeroBalance), walletEstimate: true })
+      result.set(site.id, rows)
     }
   }
   return result
 }
 
 export function displayState(state) {
-  const shared = sharedWallets(state.sites)
-  const walletSpending = walletSpendFallbacks(state.sites)
-  const unread = new Set(state.sites.filter((s) => s.provider === 'sub2api' && !shared.has(walletKey(s))).map(walletKey))
-  return { ...state, profit: profitView(state.profit), unreadWalletCount: unread.size, wallets: walletBalances(state.sites, shared), sites: state.sites.map((site) => {
-    const source = site.provider === 'sub2api' ? shared.get(walletKey(site))?.latest : site
+  const currentSites = state.sites.filter(s => !retirementStart(s))
+  const shared = sharedWallets(currentSites)
+  const walletSpending = walletSpendFallbacks(currentSites)
+  const unread = new Set(currentSites.filter((s) => s.provider === 'sub2api' && !shared.has(walletKey(s))).map(walletKey))
+  return { ...state, profit: profitView(state.profit), unreadWalletCount: unread.size, wallets: walletBalances(currentSites, shared), sites: state.sites.map((site) => {
+    const retiredFrom = retirementStart(site)
+    const source = site.provider !== 'sub2api' ? site : retiredFrom
+      ? (site.balanceKind === 'wallet' ? site : null) : shared.get(walletKey(site))?.latest
     const factor = site.autoUsd ? rmbFactor(site, site.fallbackRate) : 1
-    const points = walletSpending.get(site.id) ?? []
-    const walletToday = points.find((p) => p.day === site.periodDay)
-    const view = { ...site, accountBalance: source?.balance == null ? null : source.balance * factor,
-      todayValue: walletToday?.value ?? site.todayValue, estimatedSince: walletToday?.since ?? site.estimatedSince,
-      walletSpendEstimate: !!walletToday, history: points.length ? [...site.history, ...points] : site.history,
+    const history = new Map((site.history ?? []).map(p => [p.day, p]))
+    for (const point of walletSpending.get(site.id) ?? []) history.set(point.day, point)
+    const today = history.get(site.periodDay)
+    const fromLocal = today && usesLocal(today.reportedValue, today.localValue, today.zeroBalance)
+    const convert = value => value == null ? null : value * factor
+    return { ...site, retiredFrom, ledgerWalletKey: ledgerWalletKey(site), accountBalance: convert(source?.balance), balance: convert(site.balance),
+      todayValue: convert(today?.value ?? site.todayValue), monthValue: convert(site.monthValue),
+      estimatedSince: fromLocal ? today.since : site.estimatedSince,
+      walletSpendEstimate: !!(fromLocal && today.walletEstimate),
+      history: [...history.values()].sort((a, b) => a.day.localeCompare(b.day)).map(p => ({ ...p,
+        value: convert(p.value), reportedValue: convert(p.reportedValue), localValue: convert(p.localValue) })),
       walletChecked: source?.checked ?? null, walletSourceId: source?.id ?? null }
-    if (!site.autoUsd) return view
-    return { ...view, balance: site.balance == null ? null : site.balance * factor,
-      todayValue: view.todayValue == null ? null : view.todayValue * factor,
-      monthValue: site.monthValue == null ? null : site.monthValue * factor,
-      history: view.history.map((p) => ({ ...p, value: p.value * factor })),
-    }
   }) }
 }
 
@@ -193,10 +225,10 @@ function configureAutoUsd(site, data, enabled, fallbackRate) {
   site.fallbackRate = enabled ? fallbackRate ?? null : null
 }
 
-function queryBalance({ provider, origin, custom, userId }, token, previous) {
+function queryBalance({ provider, origin, custom, userId, accountingOrigin }, token, previous) {
   if (provider === 'custom') return queryCustom({ origin, token, custom })
   if (provider === 'sub2api') return querySub2Api({ origin, token })
-  return querySite({ origin, token, userId }, previous)
+  return querySite({ origin, token, userId, accountingOrigin }, previous)
 }
 
 function closeNotice(notice, now) {
@@ -230,6 +262,13 @@ export class Monitor {
     for (const site of this.state.sites) {
       if (['offline', 'invalid'].includes(site.health) && !site.issue) restoreLegacyIssue(site)
     }
+    const openedAt = Date.now()
+    const openingDay = dayKey(new Date(openedAt))
+    const startBalanceLedger = this.state.profit && openingDay >= balanceAccountingStart &&
+      this.state.profit.days[openingDay]?.balanceSince == null
+    const reviewArchivedCosts = Object.entries(this.state.profit?.days ?? {}).some(([day, row]) =>
+      usesLegacyUsage(day, row) && row.closed && !row.coverageReviewed)
+    if (this.state.profit?.days[dayKey(new Date(openedAt))]) captureProfit(this.state, openedAt)
     this.crypto = crypto
     this.onChange = onChange
     this.send = send
@@ -241,7 +280,7 @@ export class Monitor {
       (site.low || this.state.notices.some((n) => n.siteId === site.id && !n.closed)))
     const defaultSubIds = new Set(this.state.sites.filter((s) => s.provider === 'sub2api' && !s.autoUsd).map((s) => s.id))
     const legacySubNotice = (n) => !n.closed && n.unit === 'USD' && defaultSubIds.has(n.siteId)
-    if (this.state.notices.some(needsDeliveryRecovery) || obsoleteLow.length ||
+    if (startBalanceLedger || reviewArchivedCosts || this.state.notices.some(needsDeliveryRecovery) || obsoleteLow.length ||
         this.state.notices.some(legacySubNotice) || this.state.notices.some(unconfirmedFlashduty))
       this.change((s) => {
         for (const n of s.notices.filter(legacySubNotice)) {
@@ -253,13 +292,14 @@ export class Monitor {
         for (const old of obsoleteLow) this.evaluateBalance(s, s.sites.find((site) => site.id === old.id), Date.now())
       })
   }
-  change(edit) {
-    const next = copy(this.state)
+  change(edit, { replace = false } = {}) {
+    const next = replace ? empty() : copy(this.state)
     this.db.exec('BEGIN IMMEDIATE')
     try {
       if (next.profit && next.profit.lastDay !== dayKey(new Date(Date.now()))) captureProfit(next, Date.now())
       edit(next)
-      captureProfit(next, Date.now())
+      // A full restore commits the ledger exactly as saved. The next poll resumes it.
+      if (!replace) captureProfit(next, Date.now())
       this.db
         .prepare('INSERT OR REPLACE INTO workspace(id,data) VALUES(1,?)')
         .run(JSON.stringify(next))
@@ -291,31 +331,45 @@ export class Monitor {
     const userId = provider === 'new-api' ? text(input.userId, 24) : ''
     let token = String(input.token ?? '').trim()
     if (custom?.auth !== 'x-api-key') token = token.replace(/^Bearer\s+/i, '')
-    if (custom && input.id) {
-      const saved = this.state.sites.find((s) => s.id === input.id && s.provider === provider)
-      if (!saved || new URL(saved.origin).origin !== new URL(origin).origin) throw Error('如需查询另一个站点，请单独添加。')
+    const saved = input.id ? this.state.sites.find((s) => s.id === input.id) : null
+    const migrate = input.migrateFrom !== undefined
+    if (migrate && (!saved || provider !== 'new-api' || input.migrateFrom !== saved.origin || token))
+      throw Error('请重新打开原站点，选择沿用原 Key 和钱包。')
+    if (saved && retirementStart(saved)) throw Error('请先重新启用站点。')
+    if (input.id) {
+      if (!saved || (saved.provider ?? 'new-api') !== provider)
+        throw Error('站点不存在或类型已更改，请重新打开站点详情。')
       if (!token) {
-        if (saved.origin !== origin) throw Error('查询地址已更改，请重新填写 API Key。')
+        if (saved.origin !== origin && !migrate) throw Error('查询地址已更改，请重新填写 API Key。')
         token = await this.secret(saved.id)
       }
     }
     if (!token || token.length > 8192 || /[\r\n]/.test(token))
       throw Error(provider === 'new-api' ? '请输入有效的个人访问令牌。' : '请输入有效的 API Key。')
     if (userId && !/^[1-9]\d*$/.test(userId)) throw Error('用户 ID 应为正整数。')
-    const data = await queryBalance({ provider, origin, userId, custom }, token)
+    const started = Date.now()
+    // Keep the original namespace for ledger keys and site-specific currency units.
+    const accountingOrigin = migrate ? saved.accountingOrigin ?? saved.origin :
+      saved?.origin === origin ? saved.accountingOrigin : undefined
+    const data = await queryBalance({ provider, origin, userId, custom, accountingOrigin }, token)
+    if (migrate && (data.accountId !== saved.accountId || data.unit !== saved.unit))
+      throw Error('新网址的账户 ID 或余额单位与原钱包不一致，无法接续核算。')
+    if (userId && String(data.accountId) !== userId)
+      throw Error('令牌对应的账户与填写的用户 ID 不一致，请核对后重试。')
     const keyFingerprint = provider !== 'new-api' ? createHash('sha256').update(token).digest('hex') : undefined
     const ticket = randomUUID(),
       now = Date.now()
     for (const [id, t] of this.tickets)
       if (t.expires <= now || this.tickets.size >= 12) this.tickets.delete(id)
     this.tickets.set(ticket, {
-      provider, keyFingerprint, custom,
+      siteId: saved?.id, revision: saved?.revision,
+      provider, keyFingerprint, custom, accountingOrigin, migrate,
       origin,
       userId,
       data,
       cipher: await this.crypto.encryptStringAsync(token),
       expires: now + 300000,
-      at: now,
+      at: now, started,
     })
     const sharedSource = provider === 'sub2api' && data.balanceKind !== 'wallet'
       ? sharedWallets(this.state.sites.filter((s) => s.id !== input.id)).get(walletKey({ origin, walletGroup: input.walletGroup }))?.latest
@@ -340,13 +394,21 @@ export class Monitor {
     const t = this.tickets.get(ticket)
     if (!t || t.expires < Date.now()) throw Error('连接测试已过期，请重新测试。')
     const existing = this.state.sites.find((s) => s.id === id)
+    if (existing && retirementStart(existing)) throw Error('请先重新启用站点。')
+    if (t.siteId && (t.siteId !== id || !existing || t.revision !== existing.revision))
+      throw Error('连接测试已过期，请重新测试。')
     const provider = t.provider ?? 'new-api'
-    const sameSite = existing && (provider === 'custom'
-      ? new URL(existing.origin).origin === new URL(t.origin).origin : existing.origin === t.origin)
-    if (id && (!sameSite || (existing.provider ?? 'new-api') !== provider || existing.accountId !== t.data.accountId))
-      throw Error('新令牌属于另一个站点或账户，请单独添加。')
-    const identity = siteIdentity({ origin: t.origin, provider, keyFingerprint: t.keyFingerprint, accountId: t.data.accountId })
-    if (this.state.sites.some((s) => s.id !== id && siteIdentity(s) === identity))
+    if (id && (!existing || (existing.provider ?? 'new-api') !== provider))
+      throw Error('站点不存在或类型已更改，请重新打开站点详情。')
+    const addressChanged = existing && existing.origin !== t.origin
+    const accountChanged = existing && existing.accountId !== t.data.accountId
+    if (existing && t.siteId !== id && (accountChanged || addressChanged || existing.accountingOrigin !== t.accountingOrigin))
+      throw Error('请在该站点详情中重新测试连接。')
+    if (t.migrate && (accountChanged || t.data.unit !== existing.unit))
+      throw Error('原钱包已更新，请重新测试连接。')
+    const identities = siteIdentities({ origin: t.origin, accountingOrigin: t.accountingOrigin, provider,
+      keyFingerprint: t.keyFingerprint, accountId: t.data.accountId })
+    if (this.state.sites.some(s => s.id !== id && siteIdentities(s).some(key => identities.includes(key))))
       throw Error(provider === 'new-api' ? '该账户已经添加。' : '该 Key 已经添加。')
     const siteId = id || randomUUID()
     this.change((s) => {
@@ -360,6 +422,9 @@ export class Monitor {
       }
       if (!existing) s.sites.push(site)
       if (provider === 'custom') {
+        if (existing && !addressChanged && existing.custom?.topUpBonusPercent !== t.custom.topUpBonusPercent) {
+          delete s.profit?.walletRules?.[ledgerWalletKey(site)]
+        }
         configureAutoUsd(site, t.data, t.custom.currency === 'USD', fallbackRate)
       } else if (autoUsd !== undefined) {
         configureAutoUsd(site, t.data, autoUsd, fallbackRate)
@@ -370,25 +435,34 @@ export class Monitor {
         keyFingerprint: t.keyFingerprint,
         walletGroup: provider === 'sub2api' ? walletGroupName(walletGroup ?? existing?.walletGroup) : undefined,
         origin: t.origin,
+        accountingOrigin: t.accountingOrigin,
         userId: t.userId,
         name: text(name, 80) || new URL(t.origin).hostname + (t.keyFingerprint ? ' · ' + t.keyFingerprint.slice(0, 6) : ''),
         threshold: s.globalThreshold === null ? limit(threshold) : (existing?.threshold ?? s.globalThreshold),
         revision: site.revision + 1,
       })
       this.putSecret(siteId, t.cipher)
-      const sameMeter = existing && existing.origin === t.origin && existing.keyFingerprint === t.keyFingerprint &&
+      if (addressChanged && t.migrate) {
+        log(site, Date.now(), `站点域名已迁移至 ${t.origin}，继续使用原钱包。`)
+      } else if (addressChanged || accountChanged) {
+        for (const notice of s.notices.filter((n) => n.siteId === siteId && !n.closed)) closeNotice(notice, Date.now())
+        site.low = false
+        log(site, Date.now(), addressChanged ? `站点网址已从 ${existing.origin} 更换为 ${t.origin}。`
+          : `监控账户已从 #${existing.accountId} 更换为 #${t.data.accountId}。`)
+      }
+      const sameMeter = existing && !accountChanged && (!addressChanged || t.migrate) && existing.keyFingerprint === t.keyFingerprint &&
         existing.custom?.balancePath === t.custom?.balancePath && existing.unit === t.data.unit
       if (sameMeter && existing.checked > t.at) {
         this.evaluateBalance(s, site, Date.now())
       } else {
-        this.apply(s, site, t.data, t.at, sameMeter ? existing : null)
+        this.apply(s, site, t.data, t.at, sameMeter ? existing : null, t.started)
       }
     })
     this.tickets.delete(ticket)
     this.dispatch()
     return siteId
   }
-  apply(state, site, data, now, previous = site) {
+  apply(state, site, data, now, previous = site, started = now) {
     if (!site.autoUsd && site.provider !== 'custom' && site.unit && site.unit !== data.unit) {
       site.threshold = 0
       log(site, now, state.globalThreshold == null
@@ -403,10 +477,11 @@ export class Monitor {
         const wallet = dailySpend('custom', lastWallet, { ...data, todayValue: null, history: [] }, now)
         const point = wallet.history.at(-1)
         if (point?.day === wallet.periodDay) Object.assign(point, { at: now, since: wallet.estimatedSince })
+        wallet.accountHistory = accountWalletHistory(state.sites, site, previous, data, wallet, started, now)
         site.walletSpend = wallet
       } else delete site.walletSpend
     }
-    Object.assign(site, data, spend, { health: 'ok', checked: now, tried: now })
+    Object.assign(site, data, spend, { health: 'ok', checked: now, tried: now, balanceRequestedAt: started })
     delete site.issue
     const subject = site.provider === 'custom' ? '余额' : site.provider === 'sub2api' && site.balanceKind !== 'wallet' ? 'Key 用量' : '余额及消费统计'
     log(site, now, '已更新' + subject + (data.usageNote ? '。' + data.usageNote : ''))
@@ -451,13 +526,14 @@ export class Monitor {
       ? this.state.notices.find((n) => n.siteId === id && !n.closed && n.delivery === 'sent')
       : undefined
     const run = (async () => {
+      const started = Date.now()
       let data, error
       try {
         const token = await this.secret(id)
         if (!token) throw Error('找不到已保存的令牌，请重新填写。')
         data = await queryBalance(before, token, before)
         if (before.autoUsd) rmbFactor(data, before.fallbackRate)
-        if (data.accountId !== before.accountId) throw Error('令牌对应的账户已改变，请重新添加。')
+        if (data.accountId !== before.accountId) throw Error('令牌对应的账户已改变，请在站点详情中更新凭据。')
       } catch (e) {
         error = e
       }
@@ -474,7 +550,7 @@ export class Monitor {
           log(site, now, error.message + (retryNote ? ' ' + retryNote : '') + wait)
           return
         }
-        this.apply(s, site, data, now)
+        this.apply(s, site, data, now, site, started)
         if (emailed && site.low && s.mail.enabled && s.flashduty.enabled) {
           const n = s.notices.find((notice) => notice.id === emailed.id)
           if (n && !n.closed && n.delivery === 'sent' && (!n.flashduty || n.flashduty.status === 'cancelled')) {
@@ -505,16 +581,15 @@ export class Monitor {
     const worker = async () => {
       while (due.length) await this.poll(due.shift(), force)
     }
-    await Promise.all(Array.from({ length: Math.min(due.length, 3) }, worker))
-    if (this.state.profit) {
-      if (!this.profitFlight) this.profitFlight = pollProfit(this, force).finally(() => { this.profitFlight = null })
-      await this.profitFlight
-    }
+    if (this.state.profit && !this.profitFlight)
+      this.profitFlight = pollProfit(this, force).finally(() => { this.profitFlight = null })
+    await Promise.all([this.profitFlight, ...Array.from({ length: Math.min(due.length, 3) }, worker)])
     this.dispatch()
   }
   async setAutoUsd({ id, enabled, fallbackRate }) {
     const before = this.state.sites.find((s) => s.id === id)
     if (!before) throw Error('站点不存在。')
+    if (retirementStart(before)) throw Error('请先重新启用站点。')
     if (before.provider === 'custom') throw Error('请在自定义接口设置中修改余额币种和汇率。')
     const quote = enabled && before.usdPerUnit == null ? await readUsdQuote(before) : null
     this.change((state) => {
@@ -528,7 +603,7 @@ export class Monitor {
     })
     this.dispatch()
   }
-  async updateSite({ id, paused, threshold, remove, billing, walletGroup }) {
+  async updateSite({ id, paused, retired, threshold, remove, billing, walletGroup }) {
     this.change((s) => {
       const site = s.sites.find((v) => v.id === id)
       if (!site) throw Error('站点不存在。')
@@ -538,6 +613,26 @@ export class Monitor {
         s.notices = s.notices.filter((n) => n.siteId !== id)
         return
       }
+      const from = retirementStart(site)
+      if (typeof retired === 'boolean') {
+        if (retired === !!from) return
+        const at = Date.now(), today = dayKey(new Date(at))
+        if (retired) {
+          site.retirements ??= []
+          site.retirements.push({ from: today })
+          site.low = false
+          for (const notice of s.notices.filter(n => n.siteId === id && !n.closed)) closeNotice(notice, at)
+        } else {
+          if (from === today) site.retirements.pop()
+          else site.retirements.at(-1).until = today
+          delete site.issue
+        }
+        site.paused = retired
+        site.revision++
+        log(site, at, retired ? '站点已弃用，从今日起停止监控和利润统计。' : '站点已重新启用，从今日起恢复监控和利润统计。')
+        return
+      }
+      if (from) throw Error('请先重新启用站点。')
       if (typeof paused === 'boolean') {
         site.paused = paused
         site.revision++

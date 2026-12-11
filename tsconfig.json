@@ -8,6 +8,7 @@
     "strict": true,
     "allowImportingTsExtensions": true,
     "skipLibCheck": true,
+    "allowJs": true,
     "noEmit": true
   },
   "include": ["src"]

@@ -3,6 +3,7 @@ const api = {}
 for (const action of [
   'state',
   'saveProfitSource',
+  'setWalletTopUp',
   'exportConfig',
   'importConfig',
   'openSite',

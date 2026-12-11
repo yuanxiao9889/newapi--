@@ -2,9 +2,12 @@ export type Unit = string
 export type Theme = 'system' | 'light' | 'dark'
 export type Clock = 5 | 15 | 30 | 60
 export type Health = 'ok' | 'pending' | 'retrying' | 'invalid' | 'offline'
-export type History = { day: string; value: number }
+export type History = {
+  day: string; value: number
+  reportedValue?: number | null; localValue?: number | null; since?: number | null; walletEstimate?: boolean
+}
 export type Provider = 'new-api' | 'sub2api' | 'custom'
-export type CustomQuery = { auth: 'bearer' | 'x-api-key'; balancePath: string; currency: 'CNY' | 'USD' }
+export type CustomQuery = { auth: 'bearer' | 'x-api-key'; balancePath: string; currency: 'CNY' | 'USD'; topUpBonusPercent?: number }
 export type BalanceScope = 'tenant' | 'sub_account' | null
 export function customBalanceLabel(scope?: BalanceScope) {
   return scope === 'tenant' ? '主账户可用余额' : scope === 'sub_account' ? '子账户可用余额' : '可用余额'
@@ -36,6 +39,7 @@ export type Site = {
   accountBalance: number | null
   walletChecked: number | null
   walletSourceId: string | null
+  ledgerWalletKey: string
   balanceKind?: BalanceKind
   walletGroup?: string
   keyUsage?: {
@@ -48,6 +52,7 @@ export type Site = {
   issue?: { label: string; detail: string; count: number; retryAt: number }
   threshold: number
   paused: boolean
+  retiredFrom?: string | null
   low: boolean
   checked: number
   tried: number
@@ -101,13 +106,30 @@ export type Desk = {
   mail: Mail
   flashduty: { enabled: boolean; configured: boolean }
 }
+export type RechargeRule = { kind: 'standard' } | { kind: 'multiplier' | 'rebate'; value: number }
 export type ProfitDay = {
+  cashPaid?: number; estimatedCash?: boolean
+  balanceSince?: number; unobserved?: boolean
+  wallets?: { key: string; name: string; unit: string; opening: number | null; balance: number | null;
+    topUp: number; increases: number; resumeAdjustment?: number; rate?: number; since?: number; at?: number; value: number | null;
+    faceRate?: number; faceUnit?: Unit; displayInRmb?: boolean; openingRate?: number; multiplier?: number;
+    rule?: RechargeRule; paid?: number; estimatedPaid?: boolean; awaitingBalance?: boolean; cashPaid: number; estimatedCash: boolean }[]
+  provisional: boolean
+  subCoverageGaps: { name: string; since: number }[]
   day: string; revenue: number | null; cost: number; profit: number | null
-  estimated: boolean; missing: string[]
+  estimated: boolean; missing: string[]; partialLocal: boolean; reportedFallback: boolean; archivedEstimate: boolean
 }
 export type ProfitBook = {
   origin: string; userId: string; rate: number | null; start: string; checked: number
   error: string; days: ProfitDay[]
+}
+export function netCostText(day?: ProfitDay) {
+  if (!day || day.unobserved || (day.wallets?.length && day.wallets.every(w => w.value == null))) return '—'
+  return money(day.cost, 'CNY')
+}
+export function cashPaidText(day?: ProfitDay) {
+  if (!day || day.unobserved || day.cashPaid == null) return '—'
+  return (day.estimatedCash ? '约 ' : '') + money(day.cashPaid, 'CNY')
 }
 export const unitSymbol = (unit: Unit) =>
   unit === 'CNY' ? '¥' : unit === 'USD' ? '$' : unit.split('@')[0]
@@ -194,11 +216,25 @@ export function periodAvailable(site: Site, period: 'today' | 'month') {
 export function estimateLabel(site: Site) {
   if (site.estimatedSince == null) return ''
   const from = new Date(site.estimatedSince)
-  const scope = site.walletSpendEstimate ? '账户钱包估算' : '估算'
+  const scope = site.walletSpendEstimate ? '账户钱包估算' : '本地核算'
   return dayKey(from) === site.periodDay && (from.getHours() || from.getMinutes())
     ? time(site.estimatedSince) + ' 起' + scope : scope
 }
+export function spendComparison(site: Site) {
+  const point = site.history.find(p => p.day === site.periodDay)
+  if (point?.localValue == null || point.reportedValue == null ||
+      Math.round(point.localValue * 1e6) === Math.round(point.reportedValue * 1e6)) return null
+  const format = (v: number) => unitSymbol(site.unit) + v.toLocaleString('en-US', {
+    minimumFractionDigits: 2, maximumFractionDigits: 6,
+  })
+  const local = point.walletEstimate ? '本地（账户钱包）' : '本地'
+  const reported = site.provider === 'sub2api' ? 'Key 读取' : '平台读取'
+  const localText = local + ' ' + format(point.localValue)
+  const reportedText = reported + ' ' + format(point.reportedValue)
+  return site.estimatedSince != null ? [localText, reportedText] : [reportedText, localText]
+}
 export function stateLabel(site: Site) {
+  if (site.retiredFrom) return ['retired', '已弃用']
   if (site.paused) return ['paused', '已暂停']
   if (site.health === 'pending') return ['pending', '待首次查询']
   if (site.health === 'retrying') return ['retrying', (site.issue?.label ?? '查询异常') + ' · 待重试']

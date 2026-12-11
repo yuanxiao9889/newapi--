@@ -6,7 +6,9 @@ export function customConfig(input) {
     throw Error('请填写余额字段路径，例如 balance 或 data.balance。')
   if (!['bearer', 'x-api-key'].includes(input.auth)) throw Error('请选择有效的 API Key 鉴权方式。')
   if (!['CNY', 'USD'].includes(input.currency)) throw Error('请选择余额币种。')
-  return { balancePath, auth: input.auth, currency: input.currency }
+  const bonus = input.topUpBonusPercent ?? 0
+  if (!Number.isFinite(bonus) || bonus < 0) throw Error('充值赠送比例应为非负数。')
+  return { balancePath, auth: input.auth, currency: input.currency, ...(bonus > 0 && { topUpBonusPercent: bonus }) }
 }
 
 export async function queryCustom({ origin, token, custom }) {

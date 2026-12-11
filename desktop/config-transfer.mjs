@@ -7,6 +7,7 @@ import { mailConfig } from './mail.mjs'
 import { needsDeliveryRecovery, recoverDelivery, setRecipients } from './notice-mail.mjs'
 import { isDayKey, siteAddress } from './new-api.mjs'
 import { customConfig } from './custom-balance.mjs'
+import { creditMultiplier } from './recharge-rule.mjs'
 
 const derive = promisify(scrypt)
 export const profitSecret = 'profit-source'
@@ -92,7 +93,13 @@ function siteConfig(s) {
   const billing = s.billing == null ? null : { unit: s.billing.unit, rmbRate: s.billing.rmbRate }
   requireField(['new-api', 'sub2api', 'custom'].includes(provider) && typeof origin === 'string' && URL.canParse(origin))
   const normalized = siteAddress(origin, provider)
+  if (s.accountingOrigin !== undefined) requireField(provider === 'new-api' &&
+    typeof s.accountingOrigin === 'string' && siteAddress(s.accountingOrigin) === s.accountingOrigin)
   const custom = provider === 'custom' ? customConfig(s.custom) : undefined
+  const periods = s.retirements
+  if (periods !== undefined) requireField(Array.isArray(periods) && periods.every((p, i) =>
+    isDayKey(p?.from) && (!i || periods[i - 1].until <= p.from) &&
+    (p.until === undefined ? i === periods.length - 1 && paused : isDayKey(p.until) && p.until > p.from)))
   requireField(typeof name === 'string' && typeof walletGroup === 'string' && typeof userId === 'string' &&
     (!userId || /^[1-9]\d*$/.test(userId)) && typeof paused === 'boolean' && typeof autoUsd === 'boolean')
   if (custom) requireField(accountId === null && unit === custom.currency && !billing &&
@@ -107,13 +114,14 @@ function siteConfig(s) {
   requireField(!billing || (!autoUsd && provider === 'new-api' && [unit, 'USD'].includes(billing.unit) &&
     billing.unit !== 'CNY' && Number.isFinite(billing.rmbRate) && billing.rmbRate > 0 && Number.isFinite(balance * billing.rmbRate)))
   return { name, origin: custom ? normalized : origin, provider, custom, userId, accountId, threshold, paused, walletGroup, autoUsd, fallbackRate,
-    billing, unit, balance, checked, usdPerUnit, usdRate, balanceKind: provider === 'sub2api' ? balanceKind : undefined }
+    ...(s.accountingOrigin && { accountingOrigin: s.accountingOrigin }),
+    retirements: periods, billing, unit, balance, checked, usdPerUnit, usdRate, balanceKind: provider === 'sub2api' ? balanceKind : undefined }
 }
 
 export async function exportConfig(monitor, password) {
-  const { sites, notices, theme, minutes, globalThreshold, followSystemProxy, flashduty, mail } = monitor.state
+  const { sites, flashduty, ...workspace } = monitor.state
   // Start all local secret reads against the same in-memory snapshot before awaiting decryption.
-  const profit = monitor.state.profit
+  const { profit, mail } = workspace
   const [entries, mailSecret, flashdutyAddress, profitToken] = await Promise.all([
     Promise.all(sites.map(async (s) => {
       const token = await monitor.secret(s.id)
@@ -123,18 +131,35 @@ export async function exportConfig(monitor, password) {
     monitor.secret('mail'), monitor.secret('flashduty'), profit ? monitor.secret(profitSecret) : null,
   ])
   if (profit && !profitToken) throw Error('收入站缺少管理员凭据，请在利润页重新录入。')
-  return { bytes: await seal({ entries, notices, theme, minutes, globalThreshold, followSystemProxy, mail, mailSecret, profit, profitToken,
-    flashduty: { enabled: flashduty.enabled, address: flashdutyAddress } }, password), count: entries.length }
+  if (flashduty.configured && !flashdutyAddress) throw Error('缺少已配置的 Flashduty 集成地址，请重新填写后导出。')
+  if (mail.enabled && (mail.provider === 'resend' || mail.account) && !mailSecret)
+    throw Error('缺少已启用的邮件服务凭据，请重新填写后导出。')
+  return { bytes: await seal({ ...workspace, entries, mailSecret, profitToken,
+    flashduty: { ...flashduty, address: flashdutyAddress } }, password),
+    count: entries.length, profitDays: Object.keys(profit?.days ?? {}).length, noticeCount: workspace.notices.length }
 }
 
 export function siteIdentity(s) {
   const provider = s.provider ?? 'new-api'
-  return JSON.stringify([s.origin, provider, provider === 'new-api' ? s.accountId : s.keyFingerprint])
+  return JSON.stringify([s.accountingOrigin ?? s.origin, provider, provider === 'new-api' ? s.accountId : s.keyFingerprint])
 }
 
-export async function importConfig(monitor, bytes, password, applyPreferences) {
+export function siteIdentities(s) {
+  const keys = [siteIdentity(s)]
+  if (s.accountingOrigin && s.origin !== s.accountingOrigin) keys.push(siteIdentity({ ...s, accountingOrigin: undefined }))
+  return keys
+}
+
+export async function importConfig(monitor, bytes, password, applyPreferences, mode = 'merge') {
   const { data, fullBackup } = await unseal(bytes, password)
+  requireField(mode === 'merge' || mode === 'restore')
+  const replace = mode === 'restore'
+  if (replace && !fullBackup) throw Error('旧版文件仅包含配置，请选择合并导入。')
   requireField(data && Array.isArray(data.entries) && typeof applyPreferences === 'boolean')
+  if (replace) {
+    requireField(data.version === undefined || data.version === 1)
+    applyPreferences = true
+  }
   const { theme, minutes, globalThreshold, mailSecret } = data
   requireField(data.followSystemProxy === undefined || typeof data.followSystemProxy === 'boolean')
   requireField(['system', 'light', 'dark'].includes(theme) && [5, 15, 30, 60].includes(minutes) &&
@@ -177,6 +202,8 @@ export async function importConfig(monitor, bytes, password, applyPreferences) {
   const fdCipher = applyPreferences && fd?.address ? await monitor.crypto.encryptStringAsync(integrationAddress(fd.address)) : null
   const book = fullBackup && data.profit
   if (book) {
+    if (book.walletRules !== undefined) requireField(book.walletRules && typeof book.walletRules === 'object' &&
+      !Array.isArray(book.walletRules) && Object.values(book.walletRules).every(v => creditMultiplier(v) > 0))
     requireField(siteAddress(book.origin) === book.origin && typeof book.userId === 'string' &&
       (!book.userId || /^[1-9]\d*$/.test(book.userId)) && (book.rate == null || Number.isFinite(book.rate) && book.rate > 0) &&
       isDayKey(book.start) && isDayKey(book.lastDay) && book.start <= book.lastDay &&
@@ -187,11 +214,26 @@ export async function importConfig(monitor, bytes, password, applyPreferences) {
       requireField(isDayKey(day) && day >= book.start && day <= book.lastDay && row && typeof row.closed === 'boolean' &&
         (row.revenue === null || Number.isFinite(row.revenue)) && row.costs && typeof row.costs === 'object' &&
         Object.values(row.costs).every(c => c && typeof c.name === 'string' && (c.value === null || Number.isFinite(c.value))))
+      if (row.balanceSince != null) {
+        requireField(Number.isSafeInteger(row.balanceSince) && row.balanceSince > 0 &&
+          Object.values(row.costs).every(c => typeof c.unit === 'string' &&
+            (c.paid == null || Number.isFinite(c.paid) && c.paid >= 0 && (c.topUp === 0) === (c.paid === 0)) &&
+            [c.faceRate, c.openingRate, c.multiplier].every(v => v == null || Number.isFinite(v) && v > 0) &&
+            Number.isFinite(c.topUp) && c.topUp >= 0 && Number.isFinite(c.increases) && c.increases >= 0 &&
+            (c.resumeAdjustment == null || Number.isFinite(c.resumeAdjustment)) &&
+            (c.opening === null ? c.balance === null && c.value === null :
+              Number.isFinite(c.opening) && Number.isFinite(c.balance) && Number.isFinite(c.rate) && c.rate > 0 &&
+              Number.isSafeInteger(c.at) && Number.isFinite(c.value))))
+      }
     }
   }
-  const profitCipher = book && !monitor.state.profit ? await monitor.crypto.encryptStringAsync(data.profitToken) : null
+  const profitCipher = book && (replace || !monitor.state.profit) ? await monitor.crypto.encryptStringAsync(data.profitToken) : null
   let added = 0
   monitor.change((state) => {
+    if (replace) {
+      if (monitor.flights.size || monitor.profitFlight) throw Error('正在刷新用量，请在刷新完成后恢复。')
+      monitor.db.exec('DELETE FROM secrets')
+    }
     if (applyPreferences) {
       if (monitor.sending || monitor.sendingFlashduty) throw Error('正在发送提醒，请在投递结束后再次导入。')
       const thresholdChanged = state.globalThreshold !== globalThreshold
@@ -201,16 +243,19 @@ export async function importConfig(monitor, bytes, password, applyPreferences) {
       if (fd) monitor.applyFlashduty(state, fd.enabled, fdCipher, true)
       if (thresholdChanged) for (const s of state.sites) monitor.evaluateBalance(state, s, Date.now())
     }
-    const known = new Set(state.sites.map(siteIdentity))
+    const known = new Set(state.sites.flatMap(siteIdentities))
     if (profitCipher && !state.profit) {
       state.profit = book
       monitor.putSecret(profitSecret, profitCipher)
     }
     const restoredIds = new Map()
     for (const { site, cipher } of prepared) {
-      const key = siteIdentity(site)
-      if (known.has(key)) continue
-      known.add(key)
+      const keys = siteIdentities(site)
+      if (keys.some(key => known.has(key))) {
+        requireField(!replace)
+        continue
+      }
+      for (const key of keys) known.add(key)
       const id = fullBackup && !['mail', 'flashduty', profitSecret].includes(site.id) && !state.sites.some(s => s.id === site.id)
         ? site.id : randomUUID()
       if (fullBackup) {
@@ -238,6 +283,7 @@ export async function importConfig(monitor, bytes, password, applyPreferences) {
       }
       state.notices.sort((a, b) => b.at - a.at)
     }
-  })
+  }, { replace })
+  if (replace) monitor.tickets.clear()
   return { added, skipped: prepared.length - added }
 }

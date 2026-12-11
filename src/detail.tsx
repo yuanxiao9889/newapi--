@@ -11,8 +11,10 @@ import {
   Settings2,
   Wallet,
 } from 'lucide-react'
-import { balanceLabels, balanceText, customBalanceLabel, estimateLabel, fullTime, money, deliveryLabel, periodAvailable, series, unitName, unitSymbol, walletKeyHint, type Notice, type Site, type UsageRow } from './model'
+import { balanceLabels, balanceText, customBalanceLabel, dayKey, estimateLabel, fullTime, money, deliveryLabel, periodAvailable, series, spendComparison, unitName, unitSymbol, walletKeyHint, type Notice, type ProfitBook, type ProfitDay, type Site, type UsageRow } from './model'
 import { SiteMark, Status, Surface, Trend } from './visuals'
+import type { RechargeRule } from './model'
+import { rechargeCredit } from '../desktop/recharge-rule.mjs'
 
 function KeyCosts({ site }: { site: Site }) {
   const data = site.keyUsage
@@ -43,8 +45,92 @@ function KeyCosts({ site }: { site: Site }) {
   </section>
 }
 
+function TodayTopUp({ day, wallet, siteId }: { day: string; wallet: NonNullable<ProfitDay['wallets']>[number]; siteId: string }) {
+  const faceUnit = wallet.faceUnit ?? wallet.unit
+  const faceRate = wallet.faceRate ?? 1
+  const displayFactor = wallet.displayInRmb ? faceRate : 1
+  const displayUnit = wallet.displayInRmb ? 'CNY' : faceUnit
+  const paidTotal = wallet.cashPaid
+  const defaultRule: RechargeRule = wallet.rule ?? { kind: 'standard' }
+  const [edit, setEdit] = useState<{ mode: 'add' | 'settings' | 'total'; previous: number; previousPaid: number; previousRule?: RechargeRule } | null>(null)
+  const [cash, setCash] = useState(''), [factor, setFactor] = useState(''), [credit, setCredit] = useState('')
+  const [advanced, setAdvanced] = useState(false)
+  const [kind, setKind] = useState<'multiplier' | 'rebate'>('multiplier')
+  const [error, setError] = useState(''), [busy, setBusy] = useState(false)
+  const [notice, setNotice] = useState('')
+  const [applyToOpening, setApplyToOpening] = useState(false)
+  function open(mode: 'add' | 'settings' | 'total') {
+    setEdit({ mode, previous: wallet.topUp, previousPaid: paidTotal, previousRule: wallet.rule })
+    setCash(mode === 'total' ? String(Number(paidTotal.toFixed(8))) : '')
+    setCredit(mode === 'total' ? String(Number((wallet.topUp * displayFactor).toFixed(8))) : '')
+    setApplyToOpening(false)
+    setAdvanced(defaultRule.kind !== 'standard')
+    setKind(defaultRule.kind === 'rebate' ? 'rebate' : 'multiplier')
+    setFactor(defaultRule.kind === 'standard' ? '1' : String(defaultRule.value))
+    setError(''); setNotice('')
+  }
+  const paid = Number(cash)
+  const rule: RechargeRule = advanced ? { kind, value: Number(factor) } : { kind: 'standard' }
+  const quotedCredit = rechargeCredit(edit?.mode === 'settings' ? 1 : paid, rule, faceRate)
+  return <div className="wallet-top-up">
+    <div className="wallet-top-up-row"><span>今日充值到账 <b>{money(wallet.topUp * displayFactor, displayUnit)}</b></span>
+      {!edit && <button className="btn secondary" onClick={() => open('add')}>登记充值</button>}
+    </div>
+    <div className="wallet-top-up-meta">
+      <span>{wallet.estimatedCash ? '估算实付' : '今日实付'} {money(paidTotal, 'CNY')}</span>
+      {!edit && <button className="text-action" onClick={() => open('settings')}>充值设置{defaultRule.kind === 'rebate'
+        ? ' · 返利 ' + defaultRule.value + '%' : defaultRule.kind === 'multiplier' ? ' · ×' + defaultRule.value : ''}</button>}
+      {!edit && wallet.topUp > 0 && <button className="text-action" onClick={() => open('total')}>修正今日充值</button>}
+    </div>
+    {(notice || wallet.awaitingBalance) && <p role="status">{wallet.awaitingBalance ? '充值已登记，读到新余额后会更新这个钱包的成本。' : notice}</p>}
+    {edit && <form onSubmit={async e => {
+      e.preventDefault()
+      if (busy) return
+      if (day !== dayKey(new Date())) { setError('日期已变更，请重新打开站点详情。'); return }
+      setBusy(true); setError('')
+      try {
+        await api.setWalletTopUp({ day, key: wallet.key, ...edit, paid, rule, applyToOpening, amount: Number(credit) / displayFactor })
+        setNotice(edit.mode === 'settings' ? '充值设置已保存。' : '充值记录已保存。')
+        if (edit.mode === 'add') void api.refresh({ id: siteId }).catch(() => {})
+        setEdit(null)
+      } catch (e) { setError(message(e)) } finally { setBusy(false) }
+    }}>
+      {edit.mode !== 'settings' && <label className="field">{edit.mode === 'total' ? '今日累计实付' : '本次实付'}（人民币）
+        <input type="number" step="any" min="0" required autoFocus value={cash} onChange={e => setCash(e.target.value)} />
+      </label>}
+      {edit.mode === 'total' ? <label className="field">今日累计到账（{unitName(displayUnit)}）
+        <input type="number" step="any" min="0" required value={credit} onChange={e => setCredit(e.target.value)} />
+      </label> : <>
+        <label className="toggle"><input type="checkbox" role="switch" checked={advanced}
+          onChange={e => { setAdvanced(e.target.checked); setApplyToOpening(false) }} /><i />高级模式</label>
+        {advanced && <div className="recharge-options">
+          <div className="segmented" role="group" aria-label="优惠方式">
+            {(['multiplier', 'rebate'] as const).map(k => <button key={k} type="button" aria-pressed={kind === k}
+              className={kind === k ? 'selected' : ''} onClick={() => {
+                if (k !== kind) { setKind(k); setFactor(k === 'rebate' ? '0' : '1') }
+              }}>{k === 'rebate' ? '返利' : '倍率'}</button>)}
+          </div>
+          <label className="field">{kind === 'rebate' ? '返到钱包的比例（%）' : '充值到账倍率'}
+            <input type="number" step="any" min="0" required value={factor} onChange={e => setFactor(e.target.value)} />
+            <small>{kind === 'rebate' ? '充 100 返 15，填 15。' : '充 100 到账 115，填 1.15。'}</small>
+          </label>
+        </div>}
+      </>}
+      {edit.mode === 'add' && <p>本次到账 <b>{quotedCredit == null ? '—' : money(quotedCredit * displayFactor, displayUnit)}</b></p>}
+      {edit.mode === 'settings' && advanced && <label className="toggle"><input type="checkbox" checked={applyToOpening}
+        onChange={e => setApplyToOpening(e.target.checked)} /><i />今日的期初余额也享受相同优惠</label>}
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="wallet-top-up-actions">
+        <button type="button" className="btn secondary" disabled={busy} onClick={() => setEdit(null)}>取消</button>
+        <button className="btn primary" disabled={busy || (edit.mode !== 'total' && quotedCredit == null)}>
+          {edit.mode === 'settings' ? '保存设置' : '保存并重算'}</button>
+      </div>
+    </form>}
+  </div>
+}
 export function Detail({
   site,
+  profit,
   editGlobalThreshold,
   notices,
   preview,
@@ -53,6 +139,7 @@ export function Detail({
   inform,
 }: {
   site: Site
+  profit: ProfitBook | null
   editGlobalThreshold?: () => void
   notices: Notice[]
   preview: (n: Notice) => void
@@ -72,6 +159,9 @@ export function Detail({
   const [group, setGroup] = useState<string | null>(null)
   const isSub = site.provider === 'sub2api'
   const isCustom = site.provider === 'custom'
+  const today = dayKey(new Date())
+  const wallet = profit?.days.find(row => row.day === today)?.wallets?.find(w => w.key === site.ledgerWalletKey)
+  const comparison = spendComparison(site)
   const autoUsd = conversionDraft ?? !!site.autoUsd
   const unitChoices = [...new Set(['CNY', 'USD', site.sourceUnit ?? site.unit, site.unit])]
   const [busy, setBusy] = useState(false),
@@ -111,6 +201,17 @@ export function Detail({
           </div>
           <Status site={site} />
         </div>
+        <div className="detail-rule">
+          <div><small>站点使用状态</small>
+            <b>{site.retiredFrom ? site.retiredFrom + ' 起已弃用' : '使用中'}</b>
+            <small>{site.retiredFrom ? '重新启用后，从启用当天恢复监控和利润统计。' :
+              '弃用后停止监控，从今天起不计入利润，保留此前账目。'}</small>
+          </div>
+          <button className="btn secondary" disabled={busy} onClick={() =>
+            action(() => api.updateSite({ id: site.id, retired: !site.retiredFrom }),
+              site.retiredFrom ? '站点已重新启用' : '站点已弃用，今日利润已重新计算')
+          }>{site.retiredFrom ? '重新启用' : '弃用站点'}</button>
+        </div>
         <div className="detail-balance">
           <div className="stat-label">
             <Wallet size={16} />
@@ -122,8 +223,11 @@ export function Detail({
             : <p>{walletKeyHint}</p>}
           {site.balanceKind && site.balanceKind !== 'wallet' &&
             <p>{balanceLabels[site.balanceKind]} · {balanceText(site)}</p>}
+          {!site.retiredFrom && wallet && (wallet.opening == null
+            ? <p className="wallet-top-up">取得钱包余额基准后即可登记充值。</p>
+            : <TodayTopUp key={today + wallet.key} day={today} siteId={site.id} wallet={wallet} />)}
         </div>
-        {isSub && <div className="billing-editor">
+        {isSub && !site.retiredFrom && <div className="billing-editor">
           <div className="detail-rule"><div><small>共享钱包分组</small><b>{site.walletGroup || '默认账户'}</b></div>
             <button className="btn secondary" onClick={() => setGroup(group === null ? site.walletGroup || '' : null)}>修改分组</button>
           </div>
@@ -144,6 +248,7 @@ export function Detail({
           </div>
           <button
             className="btn secondary"
+            disabled={!!site.retiredFrom}
             onClick={editGlobalThreshold ?? (() => {
               setLimit(String(site.threshold))
               setErr('')
@@ -154,7 +259,7 @@ export function Detail({
             {editGlobalThreshold ? '统一设置' : '修改阈值'}
           </button>
         </div>}
-        {editing && !editGlobalThreshold && (!isSub || site.balanceKind === 'wallet') && (
+        {editing && !site.retiredFrom && !editGlobalThreshold && (!isSub || site.balanceKind === 'wallet') && (
           <div className="inline-edit">
             <label className="field">
               新的阈值
@@ -179,14 +284,14 @@ export function Detail({
             {site.autoUsd && <small>1 美元 = {site.usdRate ?? site.fallbackRate} 元</small>}
             {site.billing && <small>1 {unitSymbol(site.unit)} = {site.billing.rmbRate} 元</small>}
           </div>
-          {!isSub && !isCustom && !site.autoUsd && conversionDraft === null && <button className="btn secondary" aria-expanded={billingOpen} onClick={() => {
+          {!site.retiredFrom && !isSub && !isCustom && !site.autoUsd && conversionDraft === null && <button className="btn secondary" aria-expanded={billingOpen} onClick={() => {
             setBillingUnit(site.unit)
             setRate(String(site.billing?.rmbRate ?? ''))
             setErr('')
             setBillingOpen(!billingOpen)
           }}>设置单位</button>}
         </div>
-        {!isCustom && <form className="billing-editor" onSubmit={(e) => {
+        {!isCustom && !site.retiredFrom && <form className="billing-editor" onSubmit={(e) => {
           e.preventDefault()
           void action(async () => {
             await api.setAutoUsd({ id: site.id, enabled: autoUsd,
@@ -216,7 +321,7 @@ export function Detail({
             </button>
           </>}
         </form>}
-        {billingOpen && (
+        {billingOpen && !site.retiredFrom && (
           <form className="billing-editor" onSubmit={(e) => {
             e.preventDefault()
             void action(async () => {
@@ -262,12 +367,23 @@ export function Detail({
             </div>
           </div>
           <Trend data={series([site], span)} unit={site.unit} />
-          {periodAvailable(site, 'today') ? <p className="note">今日消费 {money(site.todayValue!, site.unit)} · {estimateLabel(site) || '平台统计'}</p>
+          {periodAvailable(site, 'today') ? <p className="note">今日消费 {money(site.todayValue!, site.unit)} · {estimateLabel(site) || '平台统计'}
+            {comparison && <><br />{comparison.join(' · ')}</>}</p>
             : isCustom && <p className="note">等待可比较的余额记录后估算今日消费。</p>}
+          {site.history.some(p => p.localValue != null) && <details className="key-costs">
+            <summary>每日用量核对</summary>
+            <div className="table-scroll"><table>
+              <thead><tr><th>日期</th><th>本地核算</th><th>{isSub ? 'Key 读取' : '平台读取'}</th></tr></thead>
+              <tbody>{site.history.filter(p => p.localValue != null || p.reportedValue != null).reverse().map(p => <tr key={p.day}><td>{p.day}</td>
+                <td title={p.since == null ? undefined : fullTime(p.since) + ' 起核算'}>
+                  {p.localValue == null ? '—' : money(p.localValue, site.unit)}{p.walletEstimate && '（账户钱包）'}</td>
+                <td>{p.reportedValue == null ? '—' : money(p.reportedValue, site.unit)}</td></tr>)}</tbody>
+            </table></div>
+          </details>}
           {site.usageNote && <p className="note">{site.usageNote}</p>}
         </section>
         {isSub && <KeyCosts site={site} />}
-        <div className="detail-actions">
+        {!site.retiredFrom && <div className="detail-actions">
           <button
             className="btn secondary"
             disabled={site.paused || busy}
@@ -280,7 +396,7 @@ export function Detail({
           </button>
           <button className="btn secondary" onClick={replace}>
             <KeyRound size={14} />
-            {isCustom ? '编辑余额接口' : '更换令牌'}
+            {isCustom ? '编辑余额接口' : '编辑网址和凭据'}
           </button>
           <button
             className="btn secondary"
@@ -295,7 +411,7 @@ export function Detail({
             {site.paused ? <Play size={14} /> : <Pause size={14} />}{' '}
             {site.paused ? '恢复监控' : '暂停监控'}
           </button>
-        </div>
+        </div>}
         {err && (
           <p className="feedback error" role="alert">
             {err}

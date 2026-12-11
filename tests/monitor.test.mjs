@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
+import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -9,8 +10,301 @@ import { Monitor, displayState } from '../desktop/monitor.mjs'
 import { querySite, requestJson, siteAddress } from '../desktop/new-api.mjs'
 import { deliver, emptyMail, mailConfig } from '../desktop/mail.mjs'
 import { querySub2Api } from '../desktop/sub2api.mjs'
-import { saveProfitSource } from '../desktop/profit.mjs'
-import { exportConfig, importConfig } from '../desktop/config-transfer.mjs'
+import { captureProfit, pollProfit, profitView, refreshProfitRevenue, saveProfitSource } from '../desktop/profit.mjs'
+import { setWalletTopUp } from '../desktop/balance-ledger.mjs'
+import { calculateProfitAndSpend } from '../desktop/recharge-rule.mjs'
+import { exportConfig, importConfig, siteIdentity } from '../desktop/config-transfer.mjs'
+
+test('settlement reconciles cash, credited units, net consumption and total profit', () => {
+  const base = { opening: 0, openingRate: 1, faceRate: 1 }
+  const standard = { kind: 'standard' }, factor = { kind: 'multiplier', value: 1.15 }, rebate = { kind: 'rebate', value: 15 }
+  for (const [rule, credited, cost] of [[standard, 100, 23], [factor, 115, 20], [rebate, 115, 20]]) {
+    const wallet = { ...base, balance: credited - 23, recharge: { paid: 100, rule } }
+    const result = calculateProfitAndSpend(30, [wallet])
+    assert.equal(result.cashPaid, 100)
+    assert.equal(result.wallets[0].topUp, credited)
+    assert.equal(result.cost, cost)
+    assert.equal(result.profit, 30 - cost)
+    const unused = calculateProfitAndSpend(0, [{ ...wallet, balance: credited }])
+    assert.equal(unused.profit, 0)
+    assert.equal(unused.cashPaid, 100)
+  }
+  const usd = { ...base, faceRate: 7, balance: 23, recharge: { paid: 140, rule: rebate } }
+  const refund = { opening: 115, openingRate: 100 / 115, balance: 126.5 }
+  const mixed = { opening: 100, openingRate: 1, faceRate: 1, balance: 172, recharge: { paid: 100, rule: rebate } }
+  const result = calculateProfitAndSpend(50, [usd, refund, mixed])
+  assert.equal(result.wallets[0].topUp, 23)
+  assert.equal(result.wallets[1].value, -10)
+  assert.equal(result.wallets[2].value, 40)
+  assert.equal(result.cashPaid, 240)
+  assert.equal(result.profit, 20)
+  const pending = calculateProfitAndSpend(50, [{ ...usd, balance: 0, pendingTopUpAt: 1 }])
+  assert.equal(pending.cashPaid, 140)
+  assert.equal(pending.wallets[0].value, null)
+  assert.equal(pending.profit, null)
+})
+
+test('daily wallet baselines net refunds and credited top-ups, ignore platform usage and settle the same income interval', async t => {
+  const at = (d, h, m = 0) => new Date(2026, 11, d, h, m).getTime()
+  let now = at(1, 10), revenue = 100
+  t.mock.method(Date, 'now', () => now)
+  const crypto = { encryptStringAsync: async s => Buffer.from(s), decryptStringAsync: async b => ({ result: b.toString() }) }
+  const mon = new Monitor(':memory:', crypto), restored = new Monitor(':memory:', crypto)
+  t.after(() => { mon.db.close(); restored.db.close() })
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async url => {
+    const u = new URL(url)
+    assert.equal(u.hostname, 'income.test')
+    if (u.pathname === '/api/status') return Response.json({ success: true, data: { quota_display_type: 'CNY', quota_per_unit: 1, usd_exchange_rate: 1 } })
+    assert.equal(u.pathname, '/api/log/stat')
+    requests.push(Number(u.searchParams.get('start_timestamp')))
+    return Response.json({ success: true, data: { quota: revenue } })
+  })
+  const site = { id: 'wallet', provider: 'custom', name: '上游', origin: 'https://wallet.test/balance',
+    custom: { currency: 'CNY', auth: 'bearer', balancePath: 'balance', topUpBonusPercent: 15 },
+    keyFingerprint: createHash('sha256').update('key').digest('hex'), accountId: null,
+    unit: 'CNY', balance: 115, checked: now, tried: now, threshold: 0, paused: false, revision: 1,
+    history: [], logs: [], health: 'ok', periodDay: '2026-12-01', todayValue: 9999 }
+  mon.change(s => { s.sites.push(site) })
+  mon.putSecret('wallet', Buffer.from('key'))
+  await saveProfitSource(mon, { origin: 'https://income.test', userId: '1', token: 'admin', rate: 1 })
+  const view = () => profitView(mon.state.profit, now).days[0]
+  const setBalance = (value, time) => {
+    now = time
+    mon.change(s => Object.assign(s.sites[0], { balance: value, checked: now, tried: now }))
+  }
+  setBalance(46, at(1, 10, 5))
+  assert.equal(Math.round(view().cost), 60)
+  setBalance(57.5, at(1, 10, 10))
+  assert.equal(Math.round(view().cost), 50)
+  setBalance(172.5, at(1, 10, 12))
+  const key = view().wallets[0].key, day = view().day
+  assert.equal(displayState(mon.state).sites[0].ledgerWalletKey, key)
+  assert.equal(Math.round(view().cost), -50)
+  setWalletTopUp(mon, { day, key, amount: 115, previous: 0 })
+  assert.throws(() => setWalletTopUp(mon, { day, key, amount: 230, previous: 0 }), /重新打开/)
+  assert.equal(Math.round(view().cost), 50)
+  assert.equal(view().wallets[0].increases, 126.5)
+  await pollProfit(mon, true)
+  assert.equal(requests.at(-1), at(1, 10) / 1000)
+  assert.equal(Math.round(view().profit), 50)
+  setBalance(172.5, at(1, 23, 55))
+  setBalance(161, at(2, 0, 5))
+  revenue = 30
+  await pollProfit(mon, true)
+  assert.equal(requests.at(-1), at(1, 10) / 1000)
+  assert.ok(requests.includes(at(2, 0) / 1000))
+  assert.equal(view().wallets[0].opening, 172.5)
+  assert.equal(Math.round(view().cost), 10)
+  setWalletTopUp(mon, { day: view().day, key, mode: 'add', previous: 0, paid: 50, rule: { kind: 'rebate', value: 20 } })
+  assert.deepEqual([Math.round(view().cost), Math.round(view().profit), view().provisional], [10, 20, true])
+  setBalance(221, at(2, 0, 6))
+  assert.equal(view().provisional, false)
+  const { bytes } = await exportConfig(mon, 'fixture-password')
+  await importConfig(restored, bytes, 'fixture-password', true, 'restore')
+  assert.equal(restored.state.profit.days[view().day].costs[key].paid, 50)
+  assert.deepEqual(restored.state.profit.walletRules[key], { kind: 'rebate', value: 20 })
+  assert.deepEqual(displayState(restored.state).profit, displayState(mon.state).profit)
+})
+
+test('income refresh shares the current read and completes while a wallet query is still pending', async t => {
+  const at = new Date(2026, 11, 8, 16).getTime(), day = '2026-12-08'
+  t.mock.method(Date, 'now', () => at)
+  const mon = new Monitor(':memory:', { decryptStringAsync: async b => ({ result: b.toString() }) })
+  t.after(() => mon.db.close())
+  mon.change(s => {
+    s.sites.push({ id: 'slow', name: '慢站', provider: 'custom', origin: 'https://slow.test/balance',
+      custom: { auth: 'bearer', balancePath: 'balance', currency: 'CNY' }, health: 'ok',
+      unit: 'CNY', balance: 100, checked: at, tried: at, accountId: null, logs: [], history: [] })
+    s.profit = { origin: 'https://income.test', start: day, days: {}, rate: 1, revision: 1 }
+    mon.putSecret('slow', Buffer.from('wallet'))
+    mon.putSecret('profit-source', Buffer.from('income'))
+  })
+  let releaseWallet, statReads = 0
+  const waiting = new Promise(done => { releaseWallet = done })
+  t.mock.method(globalThis, 'fetch', async input => {
+    const url = new URL(input)
+    if (url.host === 'slow.test') { await waiting; return Response.json({ balance: 100 }) }
+    if (url.pathname === '/api/status')
+      return Response.json({ success: true, data: { quota_display_type: 'USD', quota_per_unit: 1 } })
+    statReads++
+    return Response.json({ success: true, data: { quota: 123 } })
+  })
+  const sweep = mon.sweep(true)
+  try {
+    await refreshProfitRevenue(mon)
+    assert.equal(mon.flights.has('slow'), true)
+    assert.equal(mon.state.profit.days[day].revenue, 123)
+    assert.equal(statReads, 1)
+  } finally { releaseWallet(); await sweep }
+})
+
+test('restored platform readings only settle profit before wallet accounting began', async t => {
+  const now = new Date(2026, 11, 3, 10).getTime()
+  t.mock.method(Date, 'now', () => now)
+  const crypto = { encryptStringAsync: async s => Buffer.from(s), decryptStringAsync: async b => ({ result: b.toString() }) }
+  const old = new Monitor(':memory:', crypto), restored = new Monitor(':memory:', crypto)
+  t.after(() => { old.db.close(); restored.db.close() })
+  const upstream = { id: 'wallet', name: '上游', origin: 'https://upstream.test', provider: 'new-api', accountId: 1,
+    health: 'ok', unit: 'CNY', balance: 100, checked: now, usage: true, quotaScale: 1,
+    threshold: 0, paused: false, history: [], logs: [] }
+  const key = siteIdentity(upstream)
+  const row = (closed, final = false) => ({ revenue: closed ? 200 : null, closed, costs: {
+    [key]: { name: upstream.name, value: 180, reportedValue: 180, rate: 1, quotaRate: 1, final },
+  } })
+  old.state.sites = [upstream]
+  old.state.profit = { origin: 'https://income.test', userId: '1', rate: 1, revision: 1, checked: now,
+    start: '2026-11-30', lastDay: '2026-12-03', days: {
+      '2026-11-30': row(true, true), '2026-12-01': row(true), '2026-12-02': row(false), '2026-12-03': row(false),
+    } }
+  old.putSecret('wallet', Buffer.from('fixture-cost'))
+  old.putSecret('profit-source', Buffer.from('fixture-admin'))
+  const { bytes } = await exportConfig(old, 'fixture-password')
+  await importConfig(restored, bytes, 'fixture-password', true, 'restore')
+
+  const days = () => Object.fromEntries(displayState(restored.state).profit.days.map(d => [d.day, d]))
+  function assertArchivedDays() {
+    const book = days()
+    assert.equal(book['2026-11-30'].profit, 20)
+    assert.equal(book['2026-11-30'].reportedFallback, true)
+    for (const day of ['2026-12-01', '2026-12-02']) {
+      assert.equal(book[day].profit, null)
+      assert.equal(book[day].unobserved, true)
+      assert.equal(book[day].reportedFallback, false)
+    }
+  }
+  assertArchivedDays()
+  assert.equal(days()['2026-12-03'].reportedFallback, false)
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async input => {
+    const url = new URL(input)
+    requests.push(url)
+    return Response.json({ success: true, data: url.pathname === '/api/status'
+      ? { quota_display_type: 'CNY', quota_per_unit: 1, usd_exchange_rate: 1 } : { quota: 240 } })
+  })
+  await pollProfit(restored, true)
+  assertArchivedDays()
+  assert.equal(days()['2026-12-02'].revenue, 240)
+  assert.equal(restored.state.profit.days['2026-12-02'].closed, true)
+  assert.ok(requests.some(url => url.pathname === '/api/log/stat' &&
+    Number(url.searchParams.get('start_timestamp')) === new Date(2026, 11, 2).getTime() / 1000))
+  assert.ok(requests.every(url => url.hostname === 'income.test'))
+})
+
+test('cash paid and face credit have distinct costs across mixed rebates, refunds and day rollover', t => {
+  let now = new Date(2026, 11, 1, 10).getTime()
+  t.mock.method(Date, 'now', () => now)
+  const mon = new Monitor(':memory:', {})
+  t.after(() => mon.db.close())
+  const day = '2026-12-01'
+  mon.change(s => {
+    s.sites.push({ id: 'test', origin: 'https://wallet.test', name: '上游', accountId: 1, unit: 'USD',
+      balance: 0, health: 'ok', checked: now, history: [], logs: [] })
+    s.profit = { origin: 'https://income.test', days: {}, start: day }
+  })
+  const view = () => profitView(mon.state.profit, now).days[0]
+  const wallet = () => view().wallets[0]
+  const key = wallet().key
+  function sample(balance) {
+    now += 1000
+    mon.change(s => Object.assign(s.sites[0], { balance, checked: now }))
+  }
+  function add(paid, multiplier) {
+    now += 1000
+    setWalletTopUp(mon, { day, key, mode: 'add', previous: wallet().topUp, paid,
+      rule: multiplier === 1.15 ? { kind: 'rebate', value: 15 } : { kind: 'standard' } })
+  }
+  assert.equal(wallet().faceUnit, 'CNY')
+  add(100, 1.15)
+  assert.equal(wallet().awaitingBalance, true)
+  sample(115)
+  assert.equal(wallet().awaitingBalance, false)
+  assert.ok(Math.abs(view().cost) < 1e-8)
+  sample(103.5)
+  assert.ok(Math.abs(view().cost - 10) < 1e-8)
+  sample(115)
+  add(85, 1)
+  sample(160)
+  assert.equal(wallet().paid, 185)
+  assert.ok(Math.abs(view().cost - 37) < 1e-8)
+  setWalletTopUp(mon, { day, key, mode: 'settings', previous: wallet().topUp, rule: { kind: 'multiplier', value: 1.2 } })
+  assert.ok(Math.abs(view().cost - 37) < 1e-8)
+  now = new Date(2026, 11, 1, 23, 57).getTime()
+  sample(160)
+  now = new Date(2026, 11, 2, 0, 2).getTime()
+  sample(120)
+  assert.ok(Math.abs(view().cost - 37) < 1e-8)
+  assert.equal(wallet().multiplier, 1.2)
+  const old = mon.state.profit.days[day].costs[key]
+  setWalletTopUp(mon, { day, key, previous: old.topUp, previousPaid: 185, amount: 200, paid: 180 })
+  assert.ok(Math.abs(view().cost - 36) < 1e-8)
+  assert.throws(() => setWalletTopUp(mon, { day, key, previous: 200, previousPaid: 185, amount: 200, paid: 190 }))
+})
+
+test('failed wallets retain observed costs, skip missing readings and reconcile after recovery', () => {
+  const at = new Date(2026, 11, 8, 10).getTime(), day = '2026-12-08'
+  const site = { id: 'ok', name: '正常', origin: 'https://ok.test', unit: 'CNY', accountId: 1,
+    health: 'ok', balance: 50, checked: at }
+  const failed = { ...site, id: '403', name: '权限不足', origin: 'https://failed.test' }
+  const offline = { ...site, id: 'offline', name: '超时', origin: 'https://offline.test', health: 'offline', balance: null }
+  const state = { minutes: 15, sites: [site, failed, offline], profit: { origin: 'https://income.test', start: day, days: {} } }
+  captureProfit(state, at)
+  const row = state.profit.days[day]
+  const snapshot = time => {
+    captureProfit(state, time)
+    return profitView(state.profit, time).days[0]
+  }
+  const next = at + 60_000
+  Object.assign(site, { balance: 40, checked: next })
+  Object.assign(failed, { balance: 45, checked: next })
+  assert.equal(snapshot(next).profit, null)
+  row.revenue = 12
+  failed.health = 'invalid'
+  let view = snapshot(next + 1)
+  assert.deepEqual([view.cost, view.profit, view.provisional, view.missing], [15, -3, true, ['权限不足', '超时']])
+  Object.assign(failed, { health: 'ok', balance: 47, checked: next + 2 })
+  Object.assign(offline, { health: 'ok', balance: 0, checked: next + 2 })
+  view = snapshot(next + 2)
+  assert.deepEqual([view.cost, view.profit, view.provisional, view.missing], [13, -1, false, []])
+})
+
+test('wallet totals deduplicate shared accounts and isolate rate, membership and observation gaps', () => {
+  const start = new Date(2026, 11, 1, 12).getTime(), minute = 60_000, day = '2026-12-01'
+  const w = { id: 'a', name: 'A', provider: 'sub2api', origin: 'https://wallet.test', walletGroup: 'one',
+    balanceKind: 'wallet', balance: 100, unit: 'USD', health: 'ok', checked: start, autoUsd: true, usdRate: 7, usdPerUnit: 1 }
+  const s = { minutes: 15, sites: [w, { ...w, id: 'b' }, { ...w, id: 'own', origin: 'https://income.test' }],
+    profit: { origin: 'https://income.test', start: day, days: {} } }
+  function snapshot(t) {
+    captureProfit(s, t)
+    const key = Object.keys(s.profit.days).sort().at(-1)
+    s.profit.days[key].revenue = 100
+    return profitView(s.profit, t).days[0]
+  }
+  assert.equal(snapshot(start).wallets.length, 1)
+  const sharedKey = snapshot(start).wallets[0].key
+  assert.deepEqual(displayState(s).sites.slice(0, 2).map(site => site.ledgerWalletKey), [sharedKey, sharedKey])
+  Object.assign(w, { balance: 90, checked: start + minute, usdRate: 8 })
+  assert.equal(snapshot(w.checked).profit, 30)
+  s.sites.shift()
+  assert.equal(snapshot(start + 2 * minute).cost, 70)
+  s.sites.push({ ...w, id: 'second', walletGroup: 'two', balance: 500, checked: start + 3 * minute })
+  assert.equal(snapshot(start + 3 * minute).cost, 70)
+  const remaining = s.sites[0]
+  Object.assign(remaining, { checked: start + 4 * minute, balance: 101 })
+  assert.equal(snapshot(remaining.checked).cost, -7)
+  s.sites.push({ ...w, id: 'quota', name: '只有 Key 额度', walletGroup: 'three', balanceKind: 'quota' })
+  assert.deepEqual(snapshot(remaining.checked).missing, ['只有 Key 额度'])
+  assert.equal(snapshot(remaining.checked).profit, 107)
+  assert.equal(snapshot(remaining.checked).provisional, true)
+  const restart = new Date(2026, 11, 4, 12).getTime()
+  const last = snapshot(restart)
+  assert.equal(last.balanceSince, restart)
+  assert.equal(last.profit, null)
+  for (const skipped of profitView(s.profit, restart).days.slice(1, 3)) {
+    assert.equal(skipped.unobserved, true)
+    assert.equal(skipped.profit, null)
+  }
+})
 
 test('admin profit persists net site-wide revenue and reconciles each local calendar day once', async (t) => {
   const crypto = { encryptStringAsync: async v => Buffer.from(v), decryptStringAsync: async v => ({ result: v.toString() }) }
@@ -71,7 +365,7 @@ test('admin profit persists net site-wide revenue and reconciles each local cale
   await m.sweep()
   assert.deepEqual(seen.at(-1), [at(31, 0) / 1000, at(32, 0) / 1000 - 1])
   assert.deepEqual(days().map(r => [r.day, r.revenue, r.cost, r.profit, r.estimated]), [
-    ['2026-02-01', 0, 0, 0, false], ['2026-01-31', 112, 30, 82, true],
+    ['2026-02-01', 0, 0, null, false], ['2026-01-31', 112, 30, 82, true],
   ])
   assert.deepEqual(days()[0].missing, ['上游'])
   missCost = false
@@ -91,7 +385,64 @@ test('admin profit persists net site-wide revenue and reconciles each local cale
   assert.equal(await dest.secret('profit-source'), 'fixture-admin')
 })
 
-test('profit backfills whole days and counts a shared wallet estimate once until key readings arrive', async t => {
+test('retirement releases a missing daily cost and survives restart, missed days and reactivation', async t => {
+  const at = d => new Date(2026, 10, d, 12).getTime()
+  t.mock.timers.enable({ apis: ['Date'], now: at(25) })
+  const dir = await mkdtemp(join(tmpdir(), 'quotadesk-retire-'))
+  const file = join(dir, 'profit.sqlite')
+  const crypto = { encryptStringAsync: async v => Buffer.from(v), decryptStringAsync: async v => ({ result: v.toString() }) }
+  let m = new Monitor(file, crypto)
+  t.after(async () => { m.db.close(); await rm(dir, { recursive: true, force: true }) })
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async input => {
+    const url = new URL(input)
+    if (url.host === 'income.test') return Response.json({ success: true, data: url.pathname === '/api/status'
+      ? { quota_display_type: 'CNY', quota_per_unit: 1, usd_exchange_rate: 1 } : { quota: 80 } })
+    calls++
+    return Response.json({ balance: 40 })
+  })
+  const { ticket } = await m.probe({ provider: 'custom', origin: 'https://cost.test/balance', token: 'fixture',
+    custom: { auth: 'bearer', balancePath: 'balance', currency: 'CNY' } })
+  const id = m.saveSite({ ticket, name: '旧上游', threshold: 50 })
+  await saveProfitSource(m, { origin: 'https://income.test', token: 'admin', rate: 1 })
+  const rows = () => displayState(m.state).profit.days
+  const key = siteIdentity(m.state.sites[0])
+  await m.updateSite({ id, paused: true })
+  assert.deepEqual([rows()[0].profit, rows()[0].missing], [null, ['旧上游']])
+  // A previously settled day must keep its recorded cost and exchange rate.
+  m.change(s => {
+    s.profit.start = '2026-11-24'
+    s.profit.days[s.profit.start] = { revenue: 70, closed: true, coverageReviewed: true,
+      costs: { [key]: { name: '旧上游', value: 9, final: true, rate: 1 } } }
+  })
+  await m.updateSite({ id, retired: true })
+  await m.refreshSite(id)
+  assert.equal(calls, 1)
+  assert.ok(m.state.notices[0].closed)
+  assert.deepEqual(rows().map(r => [r.cost, r.profit, r.missing]), [[0, 80, []], [9, 61, []]])
+  const restored = new Monitor(':memory:', crypto)
+  t.after(() => restored.db.close())
+  const { bytes } = await exportConfig(m, 'fixture-password')
+  await importConfig(restored, bytes, 'fixture-password', false)
+  assert.equal(displayState(restored.state).sites[0].retiredFrom, '2026-11-25')
+  assert.deepEqual(displayState(restored.state).profit.days, rows())
+  m.db.close()
+  t.mock.timers.setTime(at(28))
+  m = new Monitor(file, crypto)
+  assert.equal(displayState(m.state).sites[0].retiredFrom, '2026-11-25')
+  await m.sweep(true)
+  assert.equal(calls, 1)
+  assert.ok(rows().filter(r => r.day >= '2026-11-25').every(r => r.profit === 80))
+  await m.updateSite({ id, retired: false })
+  assert.equal(calls, 2)
+  assert.deepEqual(rows().map(r => r.profit), [null, 80, 80, 80, 61])
+  await m.updateSite({ id, retired: true })
+  await m.updateSite({ id, retired: false })
+  assert.deepEqual(m.state.sites[0].retirements, [{ from: '2026-11-25', until: '2026-11-28' }])
+  assert.ok(rows().slice(1, 4).every(r => !r.missing.length && r.cost === 0))
+})
+
+test('profit backfills whole days and counts a shared wallet once even when Keys report spend', async t => {
   const m = new Monitor(':memory:', { encryptStringAsync: async v => Buffer.from(v), decryptStringAsync: async v => ({ result: v.toString() }) })
   t.after(() => m.db.close())
   const now = new Date(2026, 10, 2, 18).getTime(), today = '2026-11-02'
@@ -101,22 +452,143 @@ test('profit backfills whole days and counts a shared wallet estimate once until
   const wallet = { provider: 'sub2api', name: '共享钱包', origin: 'https://wallet.test',
     unit: 'USD', walletGroup: '', balanceKind: 'wallet', balance: 3, health: 'ok', paused: false,
     periodDay: today, todayValue: null, history: [], tried: now,
-    walletSpend: { history: [{ day: today, value: 9, at: now }] } }
+    walletSpend: { history: [{ day: today, value: 9, at: now, since: new Date(2026, 10, 1, 23, 59).getTime() }] } }
   m.change(s => { s.sites = ['a', 'b'].map(id => ({ ...wallet, id, keyFingerprint: id })) })
   await saveProfitSource(m, { origin: 'https://income.test', token: 'fixture', start: '2026-10-31' })
   const rows = () => displayState(m.state).profit.days
   assert.equal(rows()[0].profit, 21)
   assert.equal(rows()[0].estimated, true)
   await m.sweep()
-  assert.deepEqual(rows().map(r => [r.day, r.revenue, r.profit]), [[today, 30, 21], ['2026-11-01', 30, 30], ['2026-10-31', 30, 30]])
+  assert.deepEqual(rows().map(r => [r.day, r.revenue, r.profit]), [[today, 30, 21], ['2026-11-01', 30, null], ['2026-10-31', 30, null]])
   m.change(s => { s.sites[1].todayValue = 2 })
-  assert.deepEqual([rows()[0].cost, rows()[0].profit, rows()[0].missing], [2, 28, ['共享钱包']])
+  assert.deepEqual([rows()[0].cost, rows()[0].profit, rows()[0].missing], [9, 21, []])
   m.change(s => { s.sites[0].todayValue = 0; s.sites[1].todayValue = 2 })
-  assert.equal(rows()[0].cost, 2)
-  assert.equal(rows()[0].estimated, false)
+  assert.equal(rows()[0].cost, 9)
+  assert.equal(rows()[0].estimated, true)
   await saveProfitSource(m, { origin: 'https://income.test', token: '', start: '2026-10-30' })
   await m.sweep()
   assert.deepEqual(rows().map(r => r.day), [today, '2026-11-01', '2026-10-31', '2026-10-30'])
+})
+
+test('today’s profit rebuilds from current readings on open and drops a withdrawn wallet cost', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'quotadesk-current-profit-'))
+  const file = join(dir, 'profit.sqlite'), day = '2026-11-26'
+  const now = new Date(2026, 10, 26, 12).getTime()
+  t.mock.method(Date, 'now', () => now)
+  let m = new Monitor(file, {})
+  t.after(async () => { m.db.close(); await rm(dir, { recursive: true, force: true }) })
+  m.change(s => {
+    s.sites = [{ id: 'a', keyFingerprint: 'a', name: '上游', provider: 'sub2api', origin: 'https://up.test',
+      health: 'ok', unit: 'USD', balance: 7, balanceKind: 'wallet', periodDay: day, todayValue: 0,
+      history: [{ day, value: 3, localValue: 3, reportedValue: 0, since: now }], estimatedSince: now,
+      walletSpend: { history: [{ day, value: 8, at: now, since: new Date(2026, 10, 26).getTime() }] } }]
+    s.profit = { origin: 'https://income.test', start: day, lastDay: day,
+      days: { [day]: { revenue: 20, closed: false, costs: {} } } }
+  })
+  const row = () => displayState(m.state).profit.days[0]
+  assert.equal(row().profit, 12)
+  // Simulate an older saved ledger with an obsolete wallet deduction.
+  const saved = structuredClone(m.state)
+  Object.values(saved.profit.days[day].costs)[0].wallet = 18
+  m.db.prepare('UPDATE workspace SET data=? WHERE id=1').run(JSON.stringify(saved))
+  m.db.close()
+  m = new Monitor(file, {})
+  assert.equal(row().profit, 12)
+  m.change(s => { delete s.sites[0].walletSpend })
+  assert.deepEqual([row().cost, row().profit], [3, null])
+  m.change(s => Object.assign(s.sites[0], { history: [], todayValue: null, estimatedSince: null }))
+  assert.deepEqual([row().cost, row().profit, row().missing], [0, null, ['上游']])
+})
+
+test('SUB profit follows one wallet across Key handoffs and top-ups, keeping other accounts separate', async t => {
+  const m = new Monitor(':memory:', { encryptStringAsync: async v => Buffer.from(v), decryptStringAsync: async v => ({ result: v.toString() }) })
+  t.after(() => m.db.close())
+  const now = new Date(2026, 10, 26, 0).getTime(), day = '2026-11-26'
+  t.mock.timers.enable({ apis: ['Date'], now })
+  let balance = 100, other = 50
+  t.mock.method(globalThis, 'fetch', async (_, options) => Response.json({
+    mode: 'unrestricted', balance: options.headers.Authorization === 'Bearer c' ? other : balance,
+    usage: { today: { actual_cost: 1 } },
+  }))
+  m.change(s => { s.profit = { origin: 'https://income.test', start: day, lastDay: day,
+    days: { [day]: { revenue: 100, closed: false, costs: {} } } } })
+  const add = async (token, walletGroup) => {
+    const { ticket } = await m.probe({ origin: 'https://wallet.test', provider: 'sub2api', token, walletGroup })
+    return m.saveSite({ ticket, walletGroup, threshold: 0 })
+  }
+  const row = () => displayState(m.state).profit.days[0]
+  const a = await add('a', 'A')
+  assert.deepEqual([row().cost, row().reportedFallback], [1, true])
+  balance = 90
+  await m.poll(a)
+  balance = 80
+  const b = await add('b', 'A')
+  assert.deepEqual([row().cost, row().profit], [20, 80])
+  balance = 120
+  await m.poll(a)
+  balance = 115
+  await m.poll(b)
+  await m.poll(b)
+  assert.deepEqual([row().cost, row().profit, row().reportedFallback, row().partialLocal], [25, 75, false, false])
+  const c = await add('c', 'B')
+  await m.poll(c)
+  assert.equal(row().cost, 25) // A measured zero overrides this Key's reported one.
+  other = 45
+  await m.poll(c)
+  assert.deepEqual([row().cost, row().profit], [30, 70])
+})
+
+test('profit prefers a per-site local reading, including zero, before using a reported fee', t => {
+  const m = new Monitor(':memory:', {})
+  t.after(() => m.db.close())
+  const now = new Date(2026, 10, 26, 12).getTime(), day = '2026-11-26'
+  t.mock.method(Date, 'now', () => now)
+  m.change(s => {
+    s.profit = { origin: 'https://income.test', start: day, lastDay: day,
+      days: { [day]: { revenue: 100, closed: false, costs: {} } } }
+    s.sites = [{ id: 'one', name: '上游', origin: 'https://up.test', accountId: 1, unit: 'CNY', health: 'ok',
+      periodDay: day, balance: 20, todayValue: 9, history: [{ day, value: 9, reportedValue: 9, localValue: 3, since: new Date(2026, 10, 26).getTime() }] }]
+  })
+  const check = () => {
+    const r = displayState(m.state).profit.days[0]
+    return [r.cost, r.profit, r.reportedFallback]
+  }
+  assert.deepEqual(check(), [3, 97, false])
+  m.change(s => { s.sites[0].history[0].localValue = 0 })
+  assert.deepEqual(check(), [0, 100, false])
+  m.change(s => { s.sites[0].history[0].since = now })
+  assert.deepEqual(check(), [9, 91, true]) // A midday zero cannot overwrite the account's full-day spend.
+  m.change(s => { s.sites[0].history[0].localValue = 11 })
+  assert.deepEqual(check(), [11, null, false]) // Neither reading establishes an uncontested full-day cost.
+  m.change(s => { s.sites[0].history[0].localValue = null })
+  assert.deepEqual(check(), [9, 91, true])
+})
+
+test('backfill uses archived exchange rates and wallet coverage at both ends of each day', () => {
+  const at = (d, h, m = 0) => new Date(2026, 10, d, h, m).getTime()
+  const day = '2026-11-25', today = '2026-11-26', group = '["https://sub.test",""]'
+  const w = { id: 'a', name: '共享钱包', provider: 'sub2api', origin: 'https://sub.test', keyFingerprint: 'a', periodDay: today,
+    history: [], walletSpend: { history: [{ day, since: at(24, 23, 55), at: at(25, 23, 55), value: 10 }] } }
+  const second = { ...w, id: 'b', keyFingerprint: 'b', walletSpend: { history: [{ day, since: at(25, 10), at: at(25, 23, 59), value: 30 }] } }
+  const cost = { name: w.name, value: 1, group, rate: 7, final: true }
+  const row = { revenue: 100, closed: true, costs: { [siteIdentity(w)]: { ...cost }, [siteIdentity(second)]: { ...cost } } }
+  const state = { minutes: 15, sites: [w, second], profit: { origin: 'https://income.test', start: day, lastDay: today, days: { [day]: row } } }
+  const calculate = () => {
+    captureProfit(state, at(26, 20))
+    const [r] = profitView(state.profit, at(26, 20)).days
+    return [r.revenue, r.cost, r.profit]
+  }
+  assert.deepEqual(calculate(), [100, 70, 30])
+  assert.deepEqual(calculate(), [100, 70, 30])
+  row.costs[siteIdentity(w)].walletAt = at(25, 15)
+  assert.equal(calculate()[2], null)
+  row.estimateFromKnownCosts = true
+  const [estimate] = profitView(state.profit, at(26, 20)).days
+  assert.deepEqual([estimate.cost, estimate.profit, estimate.provisional], [210, -110, true])
+  assert.deepEqual(estimate.subCoverageGaps, [{ name: second.name, since: at(25, 10) }])
+  row.costs[siteIdentity(w)].walletAt = at(25, 23, 55)
+  const [complete] = profitView(state.profit, at(26, 20)).days
+  assert.deepEqual([complete.profit, complete.provisional, complete.subCoverageGaps], [30, false, []])
 })
 
 test('balance-only polling carries the last daily reading through a restart, recharge and month boundary', async (t) => {
@@ -150,7 +622,8 @@ test('balance-only polling carries the last daily reading through a restart, rec
   assert.equal(await read(32, 3, 128), 12)
   assert.equal(await read(32, 3, 128), 12)
   assert.equal(displayState(monitor.state).sites[0].todayValue, 84)
-  assert.deepEqual(site().history, [{ day: '2026-01-31', value: 10 }, { day: '2026-02-01', value: 12 }])
+  assert.deepEqual(site().history.map(p => [p.day, p.value, p.localValue, p.reportedValue]),
+    [['2026-01-31', 10, 10, null], ['2026-02-01', 12, 12, null]])
   assert.equal(await read(34, 10, 60), null)
   assert.equal(await read(34, 12, 56), 4)
   assert.equal(site().estimatedSince, at(34, 10))
@@ -159,7 +632,7 @@ test('balance-only polling carries the last daily reading through a restart, rec
   assert.deepEqual([site().todayValue, site().history], [null, []])
 })
 
-test('New API prefers direct daily spend including zero, then cumulative quota across recharges', async (t) => {
+test('New API independently tracks cumulative quota across recharges and a reported zero', async (t) => {
   const mon = new Monitor(':memory:', { encryptStringAsync: async (v) => Buffer.from(v), decryptStringAsync: async (v) => ({ result: v.toString() }) })
   t.after(() => mon.db.close())
   let quota = 500, used = 10, direct = 5
@@ -175,10 +648,12 @@ test('New API prefers direct daily spend including zero, then cumulative quota a
   used += 8
   quota += 90
   await mon.poll(id)
-  assert.equal(mon.state.sites[0].todayValue, 6.5)
+  assert.equal(mon.state.sites[0].todayValue, 4)
   direct = 0
   await mon.poll(id)
-  assert.deepEqual([mon.state.sites[0].todayValue, mon.state.sites[0].estimatedSince], [0, null])
+  const point = mon.state.sites[0].history.at(-1)
+  assert.deepEqual([point.value, point.localValue, point.reportedValue], [4, 4, 0])
+  assert.ok(mon.state.sites[0].estimatedSince)
 })
 
 test('SUB2API uses a shared wallet estimate once and replaces it with Key spend when available', async (t) => {
@@ -199,10 +674,74 @@ test('SUB2API uses a shared wallet estimate once and replaces it with Key spend 
   assert.equal(displayState(mon.state).sites.filter((s) => s.walletSpendEstimate).length, 1)
   usage = { today: { actual_cost: 0 }, total: { actual_cost: 10 } }
   await mon.poll(ids[1])
-  assert.deepEqual(amounts(), [0])
+  assert.equal(amounts().reduce((sum, n) => sum + n, 0), 10)
   usage = { total: { actual_cost: 13 } }
   await mon.poll(ids[1])
   assert.deepEqual(amounts(), [3])
+})
+
+test('SUB reports both daily readings, keeps wallet deductions at zero balance and reconciles backfilled history', async t => {
+  const at = (d, h) => new Date(2026, 9, d, h).getTime()
+  t.mock.timers.enable({ apis: ['Date'], now: at(5, 12) })
+  const folder = await mkdtemp(join(tmpdir(), 'quotadesk-sub-spend-'))
+  const database = join(folder, 'wallet.sqlite')
+  const crypto = { encryptStringAsync: async v => Buffer.from(v), decryptStringAsync: async v => ({ result: v.toString() }) }
+  let mon = new Monitor(database, crypto)
+  t.after(async () => { mon.db.close(); await rm(folder, { recursive: true, force: true }) })
+  let balance = 12, reported = 5, total = 100
+  t.mock.method(globalThis, 'fetch', async url => {
+    const day = new URL(url).searchParams.get('end_date')
+    const daily_usage = [{ date: day, actual_cost: reported }]
+    if (day === '2026-10-06') daily_usage.unshift({ date: '2026-10-05', actual_cost: 2 })
+    return Response.json({ mode: 'unrestricted', balance, daily_usage, usage: { total: { actual_cost: total } } })
+  })
+  const { ticket } = await mon.probe({ provider: 'sub2api', origin: 'https://fixture.test', token: 'key' })
+  const id = mon.saveSite({ ticket, threshold: 0, autoUsd: true, fallbackRate: 7 })
+  mon.change(s => { s.profit = { origin: 'https://income.test', start: '2026-10-05', days: {} } })
+  const view = () => displayState(mon.state)
+  const readings = () => {
+    const site = view().sites[0], point = site.history.at(-1)
+    return [site.todayValue, point.localValue, point.reportedValue, view().profit.days[0].cost]
+  }
+  assert.deepEqual(readings(), [35, null, 35, 35])
+  balance = 9
+  reported = 0
+  await mon.poll(id)
+  assert.deepEqual(readings(), [21, 21, 0, 21])
+  reported = 2
+  await mon.poll(id)
+  assert.deepEqual(readings(), [14, 21, 14, 21])
+  balance = 0
+  total++
+  await mon.poll(id)
+  assert.deepEqual(readings(), [84, 84, 14, 84])
+  mon.db.close()
+  mon = new Monitor(database, crypto)
+  await mon.poll(id)
+  assert.deepEqual(readings(), [84, 84, 14, 84])
+  t.mock.timers.setTime(at(6, 1))
+  balance = 20
+  reported = 0
+  await mon.poll(id)
+  assert.deepEqual(readings(), [0, 0, 0, 0])
+  const [prior] = view().sites[0].history
+  assert.deepEqual([prior.day, prior.value, prior.localValue, prior.reportedValue], ['2026-10-05', 84, 84, 14])
+  assert.equal(view().profit.days.find(r => r.day === '2026-10-05').cost, 84)
+})
+
+test('a quota-limited SUB Key measures its own quota when usage statistics stay at zero', async t => {
+  const mon = new Monitor(':memory:', { encryptStringAsync: async v => Buffer.from(v), decryptStringAsync: async v => ({ result: v.toString() }) })
+  t.after(() => mon.db.close())
+  let used = 13
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ mode: 'quota_limited',
+    quota: { used, remaining: 20 - used, limit: 20 }, usage: { total: { actual_cost: 0 }, today: { actual_cost: 0 } } }))
+  const { ticket } = await mon.probe({ provider: 'sub2api', origin: 'https://quota.test', token: 'key' })
+  const id = mon.saveSite({ ticket, threshold: 0 })
+  used = 20
+  await mon.poll(id)
+  const site = displayState(mon.state).sites[0], point = site.history.at(-1)
+  assert.deepEqual([site.balance, site.todayValue, point.reportedValue, point.localValue], [0, 7, 0, 7])
+  assert.equal(site.walletSpendEstimate, false)
 })
 
 test('a transient wallet failure retries once, respects cooldowns across restart and clears on recovery', async (t) => {
@@ -665,7 +1204,7 @@ test('wallet reads, optional usage, persistent alert cycles and token replacemen
   quota = 800000
   await mon.poll(id)
   assert.equal(mon.state.sites[0].usage, false)
-  assert.equal(mon.state.sites[0].todayValue, 0.7)
+  assert.ok(Math.abs(mon.state.sites[0].todayValue - 7) < 1e-10)
   assert.ok(mon.state.sites[0].estimatedSince)
   assert.ok(mon.state.notices[0].closed)
   quota = 150000
@@ -701,6 +1240,177 @@ test('wallet reads, optional usage, persistent alert cycles and token replacemen
   await mon.updateSite({ id, remove: true })
   assert.equal(mon.state.sites.length, 0)
   assert.equal(await mon.secret(id), '')
+})
+
+test('New API site edits can rotate the key, change the user ID, and switch accounts in place', async (t) => {
+  const mon = new Monitor(':memory:', {
+    encryptStringAsync: async (s) => Buffer.from(s),
+    decryptStringAsync: async (b) => ({ result: b.toString() }),
+  })
+  t.after(() => mon.db.close())
+  const origin = 'https://credentials.test'
+  const reads = []
+  t.mock.method(globalThis, 'fetch', async (input, { headers }) => {
+    const url = new URL(input)
+    assert.equal(url.origin, origin)
+    const ok = (data) => Response.json({ success: true, data })
+    if (url.pathname === '/api/status') return ok({ quota_display_type: 'USD', quota_per_unit: 100 })
+    const id = headers.Authorization === 'Bearer second-account' ? 22 : 11
+    if (url.pathname === '/api/user/self') {
+      reads.push([headers.Authorization, headers['New-Api-User']])
+      return ok({ id, quota: id === 11 ? 700 : 200 })
+    }
+    if (id === 22) return new Response(null, { status: 403 })
+    return ok(url.pathname === '/api/data/self' ? [] : { quota: 300 })
+  })
+  const probe = (input) => mon.probe({ origin, ...input })
+  const save = (p, id) => mon.saveSite({ id, ticket: p.ticket, name: '上游', threshold: 10 })
+  const id = save(await probe({ token: 'first-account' }))
+  const site = () => mon.state.sites[0]
+  const oldNoticeId = mon.state.notices[0].id
+  const stale = await probe({ id, token: '', userId: '' })
+  save(await probe({ id, token: '', userId: '11' }), id)
+  assert.deepEqual(reads.at(-1), ['Bearer first-account', '11'])
+  assert.equal(site().userId, '11')
+  save(await probe({ id, token: 'rotated', userId: '11' }), id)
+  assert.deepEqual(reads.at(-1), ['Bearer rotated', '11'])
+  assert.equal(await mon.secret(id), 'rotated')
+  assert.equal(site().todayValue, 3)
+  assert.deepEqual(mon.state.notices.map(n => n.id), [oldNoticeId])
+  assert.throws(() => save(stale, id), /过期/)
+  const before = reads.length
+  await assert.rejects(probe({ id, origin: 'https://another.test', token: '' }), /重新填写/)
+  assert.equal(reads.length, before)
+  await assert.rejects(probe({ id, token: 'second-account', userId: '11' }), /不一致/)
+  assert.equal(await mon.secret(id), 'rotated')
+  const other = save(await probe({ token: 'second-account', userId: '22' }))
+  const change = await probe({ id, token: 'second-account', userId: '22' })
+  assert.throws(() => save(change, id), /已经添加/)
+  assert.equal(site().accountId, 11)
+  await mon.updateSite({ id: other, remove: true })
+  assert.equal(save(change, id), id)
+  assert.deepEqual([site().accountId, site().userId, site().balance, site().todayValue, site().history],
+    [22, '22', 2, null, []])
+  assert.ok(mon.state.notices.find(n => n.id === oldNoticeId).closed)
+  assert.equal(mon.state.notices.filter(n => !n.closed).length, 1)
+  await mon.poll(id)
+  assert.deepEqual(reads.at(-1), ['Bearer second-account', '22'])
+})
+
+test('changing a deployment requires its key and starts a separate wallet even for the same account ID', async (t) => {
+  const mon = new Monitor(':memory:', { encryptStringAsync: async s => Buffer.from(s),
+    decryptStringAsync: async b => ({ result: b.toString() }) })
+  t.after(() => mon.db.close())
+  const day = '2026-12-08'
+  let now = new Date(day + 'T10:00:00').getTime()
+  t.mock.method(Date, 'now', () => now)
+  const original = 'https://old.test', destination = 'https://new.test'
+  let oldQuota = 800, newQuota = 200
+  const reads = []
+  t.mock.method(globalThis, 'fetch', async (input, { headers }) => {
+    const { origin, pathname } = new URL(input)
+    reads.push(origin)
+    const ok = data => Response.json({ success: true, data })
+    if (pathname === '/api/status') return ok({ quota_display_type: 'USD', quota_per_unit: 100 })
+    if (headers.Authorization !== (origin === original ? 'Bearer old-key' : 'Bearer new-key'))
+      return new Response(null, { status: 401 })
+    if (pathname === '/api/user/self') return ok({ id: 1, quota: origin === original ? oldQuota : newQuota })
+    return new Response(null, { status: 403 })
+  })
+  const save = (p, id) => mon.saveSite({ id, ticket: p.ticket, threshold: 10, name: '上游' })
+  const id = save(await mon.probe({ origin: original, token: 'old-key' }))
+  mon.change(s => { s.profit = { origin: 'https://income.test', days: {}, start: day } })
+  const firstNotice = mon.state.notices[0].id
+  oldQuota = 700
+  now += 60_000
+  await mon.poll(id)
+  const count = reads.length
+  await assert.rejects(mon.probe({ id, origin: destination, token: '' }), /重新填写/)
+  assert.equal(reads.length, count)
+  await assert.rejects(mon.probe({ id, origin: destination, token: 'wrong-key' }))
+  assert.equal(await mon.secret(id), 'old-key')
+  const unbound = await mon.probe({ origin: destination, token: 'new-key' })
+  assert.throws(() => save(unbound, id), /重新测试/)
+  const edit = await mon.probe({ id, origin: destination, token: 'new-key' })
+  assert.equal(mon.state.sites[0].origin, original)
+  assert.equal(save(edit, id), id)
+  assert.equal(mon.state.sites.length, 1)
+  assert.equal(mon.state.sites[0].origin, destination)
+  assert.equal(mon.state.sites[0].todayValue, null)
+  assert.ok(mon.state.notices.find(n => n.id === firstNotice).closed)
+  newQuota = 100
+  now += 60_000
+  await mon.poll(id)
+  assert.equal(reads.at(-1), destination)
+  assert.equal(mon.state.sites[0].todayValue, 1)
+  const costs = Object.values(mon.state.profit.days[day].costs)
+  assert.deepEqual(costs.map(c => [c.inactive, c.opening, c.balance, c.value]), [[true, 8, 7, 1], [false, 2, 1, 1]])
+})
+
+test('confirmed New API domain migrations keep the original key, wallet, top-ups and daily cost across a restore', async t => {
+  const crypto = { encryptStringAsync: async s => Buffer.from(s), decryptStringAsync: async b => ({ result: b.toString() }) }
+  const mon = new Monitor(':memory:', crypto), restored = new Monitor(':memory:', crypto)
+  t.after(() => { mon.db.close(); restored.db.close() })
+  const day = '2026-12-08', origin = 'https://original.test', destination = 'https://renamed.test'
+  let now = new Date(day + 'T23:48:00').getTime(), balance = 100, accountId = 12, unit = 'TOKENS'
+  t.mock.method(Date, 'now', () => now)
+  const reads = []
+  t.mock.method(globalThis, 'fetch', async (input, { headers }) => {
+    const url = new URL(input), ok = data => Response.json({ success: true, data })
+    if (url.pathname === '/api/status') return ok({ quota_display_type: unit, quota_per_unit: 1 })
+    assert.equal(headers.Authorization, 'Bearer unchanged')
+    if (url.pathname === '/api/user/self') {
+      reads.push(url.origin)
+      return ok({ id: accountId, quota: balance })
+    }
+    return new Response(null, { status: 403 })
+  })
+  const save = (probe, id) => mon.saveSite({ ticket: probe.ticket, id, name: '上游', threshold: 200 })
+  const id = save(await mon.probe({ origin, token: 'unchanged' }))
+  mon.change(s => {
+    s.profit = { origin: 'https://income.test', userId: '', revision: 1, checked: now, days: {}, start: day }
+    mon.putSecret('profit-source', Buffer.from('admin'))
+  })
+  const key = displayState(mon.state).sites[0].ledgerWalletKey
+  const rule = { kind: 'multiplier', value: 2 }
+  setWalletTopUp(mon, { mode: 'add', day, key, previous: 0, paid: 50, rule })
+  mon.change(s => { s.profit.days[day].revenue = 90 })
+  const migration = { id, origin: destination, migrateFrom: origin, token: '' }
+  now += 60_000
+  balance = 180
+  accountId = 99
+  await assert.rejects(mon.probe(migration), /账户 ID/)
+  accountId = 12
+  unit = 'USD'
+  await assert.rejects(mon.probe(migration), /余额单位/)
+  unit = 'TOKENS'
+  const stale = await mon.probe(migration)
+  assert.equal(save(await mon.probe(migration), id), id)
+  assert.throws(() => save(stale, id), /过期/)
+  assert.equal(reads.at(-1), destination)
+  assert.equal(await mon.secret(id), 'unchanged')
+  assert.equal(mon.state.notices.length, 1)
+  const view = profitView(mon.state.profit, now).days[0]
+  assert.equal(view.wallets.length, 1)
+  assert.deepEqual([view.wallets[0].key, view.wallets[0].opening, view.wallets[0].balance, view.cashPaid, view.cost, view.profit],
+    [key, 100, 180, 50, 15, 75])
+  for (const address of [origin, destination]) {
+    const duplicate = await mon.probe({ origin: address, token: 'unchanged' })
+    assert.throws(() => save(duplicate), /已经添加/)
+  }
+  const { bytes } = await exportConfig(mon, 'test-passphrase')
+  await importConfig(restored, bytes, 'test-passphrase', true, 'restore')
+  assert.deepEqual(restored.state.profit.walletRules[key], rule)
+  balance = 160
+  now += 5 * 60_000
+  await restored.poll(id)
+  assert.equal(reads.at(-1), destination)
+  assert.equal(restored.state.profit.days[day].costs[key].value, 30)
+  now += 10 * 60_000
+  balance = 156
+  await restored.poll(id)
+  const next = profitView(restored.state.profit, now).days[0]
+  assert.deepEqual(next.wallets.map(w => [w.key, w.opening, w.rate, w.value]), [[key, 160, 0.75, 3]])
 })
 
 test('opt-in USD conversion uses the site rate for display, usage and low-balance notices', async (t) => {

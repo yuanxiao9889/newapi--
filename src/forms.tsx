@@ -59,6 +59,9 @@ export function AddSite({
   const [walletGroup, setWalletGroup] = useState(existing?.walletGroup ?? '')
   const isSub = provider === 'sub2api'
   const isCustom = provider === 'custom'
+  const [keepWallet, setKeepWallet] = useState(false)
+  const addressChanged = !!existing && existing.origin !== url.trim()
+  const canKeepToken = !!existing && (!addressChanged || keepWallet)
   const isTokenMei = url === tokenMeiUrl && custom.auth === 'bearer' && custom.balancePath === 'balance' && custom.currency === 'CNY'
   const autoUsd = isCustom ? custom.currency === 'USD' : convertUsd
   const [fallbackRate, setFallbackRate] = useState(String(existing?.fallbackRate ?? ''))
@@ -87,7 +90,8 @@ export function AddSite({
     setBusy(true)
     try {
       if (!probe) {
-        setProbe(await api.probe({ origin: url, token, userId, provider, custom: isCustom ? custom : undefined, id: existing?.id, walletGroup }))
+        setProbe(await api.probe({ origin: url, token, userId, provider, custom: isCustom ? custom : undefined,
+          id: existing?.id, walletGroup, migrateFrom: keepWallet ? existing?.origin : undefined }))
         return
       }
       const value = globalThreshold ?? Number(threshold)
@@ -113,7 +117,7 @@ export function AddSite({
     }
   }
   return (
-    <Surface name={existing ? (isCustom ? '编辑余额接口' : '更换访问令牌') : '添加监控站点'} open close={close}>
+    <Surface name={existing ? (isCustom ? '编辑余额接口' : '编辑网址和凭据') : '添加监控站点'} open close={close}>
       <form className="desktop-site-form" onSubmit={submit}>
         <div className="form-body">
           <fieldset disabled={busy}>
@@ -144,14 +148,24 @@ export function AddSite({
                 placeholder={isCustom ? 'https://api.example.com/v1/balance' : 'https://api.example.com'}
                 required
                 value={url}
-                readOnly={!!existing && !isCustom}
                 onChange={(e) => {
                   setUrl(e.target.value)
-                  if (isCustom) setToken('')
+                  setKeepWallet(false)
+                  setToken('')
                   setProbe(null)
+                  setErr('')
                 }}
               />
             </label>
+            {provider === 'new-api' && addressChanged && <label className="toggle">
+              <input type="checkbox" checked={keepWallet} onChange={e => {
+                setKeepWallet(e.target.checked)
+                setToken('')
+                setProbe(null)
+                setErr('')
+              }} />
+              <i /> 同一站点更换域名，沿用原 Key 和钱包
+            </label>}
             {/^http:\/\//i.test(url) && (
               <p className="note">该地址使用 HTTP，访问令牌将通过未加密连接传输。</p>
             )}
@@ -172,9 +186,10 @@ export function AddSite({
               <input
                 type="password"
                 autoComplete="off"
-                required={!isCustom || !existing || existing.origin !== url}
+                disabled={keepWallet}
+                required={!canKeepToken}
                 value={token}
-                placeholder={isCustom ? (existing?.origin === url ? '留空沿用已保存的 Key' : '粘贴查询余额的 API Key')
+                placeholder={keepWallet ? '使用已保存的 Key 测试新网址' : canKeepToken ? '留空沿用已保存的 Key' : existing ? '请输入新网址使用的 Key' : isCustom ? '粘贴查询余额的 API Key'
                   : isSub ? '粘贴 SUB2API 的 Key' : '粘贴 New API 个人访问令牌'}
                 onChange={(e) => {
                   setToken(e.target.value)
@@ -217,6 +232,7 @@ export function AddSite({
                 用户 ID（旧版站点选填）
                 <input
                   inputMode="numeric"
+                  pattern="[1-9][0-9]*"
                   value={userId}
                   placeholder="例如 123"
                   onChange={(e) => {
@@ -232,6 +248,11 @@ export function AddSite({
                 }} />
               </label>}
             </div>
+            {isCustom && <details><summary>高级模式 · 初始充值返利</summary><label className="field">充值赠送比例（%）
+              <input type="number" min="0" step="any" placeholder="0" value={custom.topUpBonusPercent ?? ''}
+                onChange={(e) => editCustom({ topUpBonusPercent: e.target.value === '' ? undefined : e.target.valueAsNumber })} />
+              <small>每充 100 送 15 就填 15。利润按实付成本核算。</small>
+            </label></details>}
             {isSub && <p className="note">每个账户添加一把能查钱包余额的 Key 即可。同一站点有多个账户时，请分别命名分组。</p>}
             {isTokenMei && isCustom && <p className="note">主账户 Key 查询主账户余额，子账户 Key 查询自己的额度。同一钱包只需添加一把 Key。</p>}
             {!isCustom && <label className="toggle threshold-toggle">
@@ -283,6 +304,10 @@ export function AddSite({
                 <br />
                 {isCustom ? '保存后按余额变化估算今日消费' : probe.usage ? '已读取消费统计' : '暂无平台消费统计'}
                 {probe.usageNote ? ' · ' + probe.usageNote : ''}
+                {addressChanged && <><br />{keepWallet ? '保存后将沿用原钱包的余额基准和充值记录。' : '保存后将监控新网址，按新网址的钱包余额核算成本。'}</>}
+                {provider === 'new-api' && existing && existing.accountId !== probe.accountId && <><br />
+                  保存后将从账户 #{existing.accountId} 切换到 #{probe.accountId}，余额、消费趋势和预警将按新账户计算。
+                </>}
               </span>
             </div>
           )}

@@ -132,7 +132,8 @@ test('a complete backup restores monitoring history, both notification channels 
       delivery: 'sent', recipients: open.recipients.map(r => ({ ...r, delivery: 'sent' })),
       flashduty: { status: 'sent', confirmedAt: 150, attempts: 1, balance: 24, threshold: 50 } })
   })
-  const { bytes } = await exportConfig(src, password)
+  const { bytes, count, profitDays, noticeCount } = await exportConfig(src, password)
+  assert.deepEqual([count, profitDays, noticeCount], [1, 0, 2])
   for (const value of ['mail-key', 'fixture-restore', '历史查询记录', 'previous-alert'])
     assert.ok(!bytes.includes(Buffer.from(value)))
   await importConfig(dest, bytes, password, true)
@@ -154,6 +155,17 @@ test('a complete backup restores monitoring history, both notification channels 
   assert.equal(dest.state.notices.length, 2)
 })
 
+test('a configured notification credential cannot silently disappear from a backup', async t => {
+  const src = machine(t, 'source')
+  src.change(s => { s.flashduty.configured = true })
+  await assert.rejects(exportConfig(src, password), /Flashduty/)
+  src.change(s => {
+    s.flashduty.configured = false
+    s.mail = { ...emptyMail, enabled: true, provider: 'resend', from: 'from@example.test', to: 'to@example.test' }
+  })
+  await assert.rejects(exportConfig(src, password), /邮件服务凭据/)
+})
+
 test('v1 settings-only files still restore the original snapshot and saved mail', async (t) => {
   const dest = machine(t, 'target')
   const header = Buffer.from('QuotaDesk config v1\n'), salt = Buffer.alloc(16, 1), nonce = Buffer.alloc(12, 2)
@@ -165,6 +177,7 @@ test('v1 settings-only files still restore the original snapshot and saved mail'
     accountId: 42, unit: 'CNY', checked: 100, balance: 8, threshold: 5, paused: true }
   const body = Buffer.concat([cipher.update(JSON.stringify({ ...prefs, entries: [{ site, token: 'v1-token' }] })), cipher.final()])
   const bytes = Buffer.concat([header, salt, nonce, cipher.getAuthTag(), body])
+  await assert.rejects(importConfig(dest, bytes, password, true, 'restore'), /旧版.*合并导入/)
   assert.deepEqual(await importConfig(dest, bytes, password, true), { added: 1, skipped: 0 })
   const restored = dest.state.sites[0]
   assert.equal(restored.balance, 8)
@@ -174,10 +187,61 @@ test('v1 settings-only files still restore the original snapshot and saved mail'
   assert.equal(await dest.secret('mail'), 'v1-mail')
 })
 
+test('full restore replaces a populated workspace and its secrets atomically, including an empty backup', async t => {
+  setupFetch(t)
+  const now = new Date(2026, 10, 27, 10).getTime(), day = '2026-11-27'
+  t.mock.method(Date, 'now', () => now)
+  const src = machine(t, 'backup'), dest = machine(t, 'local')
+  const blank = (await exportConfig(src, password)).bytes
+  const restoredId = await add(src, 'new-api', '备份站点', 'backup-token')
+  const localId = await add(dest, 'new-api', '同一账户的旧配置', 'local-token')
+  const extra = await add(dest, 'sub2api', '本机独有', 'fixture-sub-key')
+  await dest.configure({ config: emptyMail, secret: 'old-mail' })
+  src.preferences({ theme: 'dark', minutes: 30, followSystemProxy: false })
+  for (const [m, origin, revenue] of [[src, 'https://backup.test', 115], [dest, 'https://local.test', 99]]) {
+    m.change(s => {
+      s.profit = { origin, userId: '1', revision: 1, checked: now, start: day, lastDay: day,
+        days: { [day]: { revenue, closed: false, costs: {}, minutes: 15 } } }
+      s.notices.push({ id: 'same-notice-id', site: s.sites[0].name, siteId: s.sites[0].id, at: now,
+        closed: now, balance: 5, threshold: 10, unit: 'CNY' })
+    })
+    m.putSecret('profit-source', await m.crypto.encryptStringAsync(origin))
+  }
+  const { bytes } = await exportConfig(src, password)
+  const original = structuredClone(dest.state)
+  const { ticket } = await dest.probe({ provider: 'new-api', origin: 'https://fixture.test', token: 'stale-token' })
+  const oldSecrets = () => dest.db.prepare('SELECT * FROM secrets ORDER BY id').all()
+  const oldCredentials = oldSecrets()
+  const write = dest.putSecret.bind(dest)
+  const failure = t.mock.method(dest, 'putSecret', (id, cipher) => {
+    if (id === restoredId) throw Error('fixture restore failure')
+    write(id, cipher)
+  })
+  await assert.rejects(importConfig(dest, bytes, password, true, 'restore'), /fixture restore failure/)
+  assert.deepEqual(dest.state, original)
+  assert.deepEqual(oldSecrets(), oldCredentials)
+  assert.ok(dest.tickets.has(ticket))
+  failure.mock.restore()
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.deepEqual(await importConfig(dest, bytes, password, false, 'restore'), { added: 1, skipped: 0 })
+    assert.deepEqual(dest.state.sites.map(s => [s.id, s.name]), [[restoredId, '备份站点']])
+    assert.deepEqual(dest.state.notices, src.state.notices)
+    assert.deepEqual(dest.state.profit, src.state.profit)
+    assert.deepEqual([dest.state.theme, dest.state.minutes, dest.state.followSystemProxy], ['dark', 30, false])
+    assert.equal(await dest.secret(restoredId), 'backup-token')
+    assert.equal(await dest.secret('profit-source'), 'https://backup.test')
+    for (const id of [localId, extra, 'mail']) assert.equal(await dest.secret(id), '')
+    assert.equal(dest.tickets.size, 0)
+  }
+  await importConfig(dest, blank, password, true, 'restore')
+  assert.deepEqual(dest.state, machine(t, 'empty').state)
+  assert.deepEqual(oldSecrets(), [])
+})
+
 test('custom balance monitors keep their query, key and alert behavior across configuration transfer', async (t) => {
   const src = machine(t, 'source'), dest = machine(t, 'target')
   const origin = 'https://fixture.test/v1/balance'
-  const custom = { auth: 'bearer', balancePath: 'balance', currency: 'CNY' }
+  const custom = { auth: 'bearer', balancePath: 'balance', currency: 'CNY', topUpBonusPercent: 15 }
   const input = { provider: 'custom', token: 'fixture-custom-key', origin, custom }
   let amount = '12.50', scope = 'tenant'
   t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -217,7 +281,7 @@ test('custom balance monitors keep their query, key and alert behavior across co
   const edited = await src.probe({ ...input, id, token: '' })
   assert.equal(edited.balance, 0)
   await assert.rejects(src.probe({ ...input, id, token: '', origin: origin + '/changed' }), /重新填写/)
-  await assert.rejects(src.probe({ ...input, id, origin: 'https://elsewhere.test' }), /另一个站点/)
+  await assert.rejects(src.probe({ ...input, id, token: '', origin: 'https://elsewhere.test' }), /重新填写/)
 })
 
 test('custom queries support nested numeric fields, X-API-Key and dollar balances', async (t) => {

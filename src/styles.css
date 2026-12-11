@@ -663,6 +663,27 @@ main {
   display: inline-grid;
   place-items: center;
 }
+.today-spend .stat-foot {
+  height: auto;
+  min-height: 17px;
+}
+.spend-ledger {
+  align-self: stretch;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 3px 6px;
+  margin: 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--edge);
+  font-size: 12px;
+  color: var(--muted);
+}
+.spend-ledger dd {
+  margin: 0;
+  text-align: right;
+  color: var(--secondary);
+  font-variant-numeric: tabular-nums;
+}
 .violet {
   background: var(--soft-violet);
   color: var(--violet-ink);
@@ -887,7 +908,7 @@ main {
   height: 100%;
   width: 100%;
   display: block;
-  overflow: visible;
+  overflow: hidden;
 }
 .axis-x {
   grid-column: 2;
@@ -1221,6 +1242,7 @@ tbody tr:hover {
   overflow-wrap: anywhere;
 }
 .status.paused,
+.status.retired,
 .status.pending {
   background: var(--subtle);
   color: var(--muted);
@@ -1401,6 +1423,45 @@ tbody tr:hover {
 }
 .detail-balance .stat-label {
   color: var(--violet-ink);
+}
+.wallet-top-up {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--edge);
+}
+.wallet-top-up-row, .wallet-top-up-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.wallet-top-up-row {
+  justify-content: space-between;
+  font-size: 13px;
+}
+.wallet-top-up form {
+  margin-top: 12px;
+}
+.recharge-options {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  margin: 12px 0;
+}
+.recharge-options .field {
+  width: 100%;
+}
+.wallet-top-up-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.wallet-top-up-actions {
+  justify-content: flex-end;
+  margin-top: 10px;
 }
 .detail-balance strong,
 .email-amount {
